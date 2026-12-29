@@ -251,7 +251,11 @@ pub fn find_alive_server(uris: &[String], xray_bin: &str) -> Result<String> {
         .filter_map(|(i, uri)| match crate::protocol::parse_uri(uri) {
             Ok(params) => Some((uri, params)),
             Err(_) => {
-                debug!("[{}/{}] skipping unparseable URI", i + 1, uris.len());
+                log::warn!(
+                    "subscription URI parser: [{}/{}] skipping unparseable URI",
+                    i + 1,
+                    uris.len()
+                );
                 None
             }
         })

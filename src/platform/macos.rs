@@ -253,12 +253,37 @@ fn disable_proxy_commands(service: &str) -> Vec<Vec<&str>> {
     ]
 }
 
+// The first line is networksetup's legend. A leading star marks an offline
+// or disabled service, which can still retain proxy settings.
+fn matching_proxy_commands<'a>(
+    services: &'a str,
+    host: &str,
+    port: u16,
+    mut status: impl FnMut(&str) -> Result<ProxyStatus>,
+) -> Result<Vec<Vec<&'a str>>> {
+    let mut commands = Vec::new();
+    for line in services.lines().skip(1) {
+        let service = line.strip_prefix('*').unwrap_or(line);
+        if service.is_empty() {
+            continue;
+        }
+        let proxies = status(service)?;
+        let infos = [proxies.socks, proxies.http, proxies.https];
+        for (command, proxy) in disable_proxy_commands(service).into_iter().zip(infos) {
+            if proxy.enabled && proxy.server == host && proxy.port.parse::<u16>() == Ok(port) {
+                commands.push(command);
+            }
+        }
+    }
+    Ok(commands)
+}
+
 impl Platform for MacOsPlatform {
     fn detect_active_service(&self) -> Result<String> {
         let route_output = Command::new("route")
-            .args(["get", "default"])
+            .args(["-n", "get", "default"])
             .output()
-            .context("Failed to run 'route get default'")?;
+            .context("Failed to run 'route -n get default'")?;
         let route_str = String::from_utf8_lossy(&route_output.stdout);
 
         let iface = match parse_default_interface(&route_str) {
@@ -295,6 +320,16 @@ impl Platform for MacOsPlatform {
         debug!("disabling proxies on '{}'", service);
         let commands = disable_proxy_commands(service);
         run_networksetup_all(&commands)
+    }
+
+    fn disable_matching_proxies(&self, host: &str, port: u16) -> Result<bool> {
+        let services = run_networksetup(&["-listallnetworkservices"])?;
+        let commands = matching_proxy_commands(&services, host, port, |service| {
+            self.proxy_status(service)
+                .with_context(|| format!("checking proxies on {service}"))
+        })?;
+        run_networksetup_all(&commands)?;
+        Ok(!commands.is_empty())
     }
 
     fn proxy_status(&self, service: &str) -> Result<ProxyStatus> {
@@ -378,7 +413,7 @@ fn interface_inets(interface: &str) -> Vec<InetAddr> {
     inets
 }
 
-/// Extracts the interface name (e.g. "en0") from `route get default` output.
+/// Extracts the interface name (e.g. "en0") from `route -n get default` output.
 pub fn parse_default_interface(output: &str) -> Option<String> {
     for line in output.lines() {
         let trimmed = line.trim();
@@ -505,6 +540,28 @@ fn build_osascript_command(commands: &[Vec<&str>]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_matches_only_enabled_protocols_on_the_configured_endpoint() {
+        let services = "legend\nWi-Fi\n*USB Ethernet\n";
+        let commands = matching_proxy_commands(services, "127.0.0.1", 21080, |service| {
+            let proxy = |enabled, server: &str, port: &str| ProxyInfo {
+                enabled,
+                server: server.into(),
+                port: port.into(),
+            };
+            Ok(ProxyStatus {
+                socks: proxy(service == "USB Ethernet", "127.0.0.1", "21080"),
+                http: proxy(true, "127.0.0.1", "21081"),
+                https: proxy(true, "other.example", "21080"),
+            })
+        })
+        .unwrap();
+        assert_eq!(
+            commands,
+            [vec!["-setsocksfirewallproxystate", "USB Ethernet", "off"]]
+        );
+    }
 
     #[test]
     fn parse_proxy_info_enabled() {

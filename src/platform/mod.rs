@@ -72,6 +72,8 @@ pub trait Platform {
     fn detect_active_service(&self) -> Result<String>;
     fn enable_proxy(&self, service: &str, host: &str, port: u16) -> Result<()>;
     fn disable_proxy(&self, service: &str) -> Result<()>;
+    #[cfg(target_os = "macos")]
+    fn disable_matching_proxies(&self, host: &str, port: u16) -> Result<bool>;
     fn proxy_status(&self, service: &str) -> Result<ProxyStatus>;
     fn discover_corporate_dns(&self) -> Result<BTreeMap<String, String>>;
     /// Every resolver the system knows about, global ones included.

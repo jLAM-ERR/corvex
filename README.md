@@ -34,7 +34,7 @@ The script needs `curl` and `tar`; `unzip` is required only when it has to insta
 
 ### Supported platforms
 
-`install.sh` supports macOS (arm64, x86_64) and Linux (x86_64). On Windows, download the release zip from [Releases](https://github.com/jLAM-ERR/corvex/releases) manually. corvex itself runs on macOS, Linux, and Windows.
+`install.sh` supports macOS (Apple Silicon only) and Linux (x86_64). On Windows, download the release zip from [Releases](https://github.com/jLAM-ERR/corvex/releases) manually. corvex itself runs on macOS, Linux, and Windows.
 
 ### Installation from source
 
@@ -93,7 +93,7 @@ corvex dns      # Diagnose the system resolvers when name resolution misbehaves
 | Command | Description |
 |---------|-------------|
 | `start` | Load `corvex.json`, resolve server, start xray (+ AWG tunnel if vpn://), enable system proxy |
-| `stop` | Stop xray first; only if that succeeds, disable system proxy and stop AWG tunnel |
+| `stop` | Stop xray, disable system proxy and stop AWG. On macOS, also clear matching proxies when xray is already gone. |
 | `restart` | Same flow as `start`: stops the running xray (and stale AWG tunnel), re-reads config, re-resolves server, re-applies system proxy |
 | `reload` | Validate config and send SIGHUP to xray |
 | `status` | Show engine type (xray / AWG+xray), process state, ports, proxy settings |
@@ -305,7 +305,7 @@ If xray has ever been started with `sudo`, a plain `corvex start` can fail becau
 - **A tracked root-owned xray is running** (`start` reports it's already running as another user): run `sudo corvex stop` once, then plain `corvex start`. Do **not** run `sudo corvex start` — that starts another root-owned xray and you're back where you started. If `sudo corvex stop` instead reports xray isn't running while `corvex status` still shows the root-owned process, `sudo` reset your environment (common on Linux) — use `sudo kill <pid>` directly, or `sudo -E corvex stop` to preserve it.
 - **An untracked xray is running** (an orphan, reported by `status` or a failed `start`): orphan detection and the lifecycle commands (`start`/`stop`/`reload`) only ever signal the daemon recorded in the PID file, so none of them can stop this one for you — corvex's own short-lived health-check processes are a separate matter, owned and cleaned up by the check itself. Stop the orphan yourself with `sudo kill <pid>` (or plain `kill <pid>` if you own it) — check with `ps -p <pid>` first, since the report is a snapshot and PIDs get reused.
 
-**Killing a process leaves the system proxy enabled.** `kill` stops xray and nothing else, so the proxy still points at `127.0.0.1:<port>`. If the process you killed was the one serving that port, everything using the system proxy fails with connection errors until you run `corvex start` again. Note that `corvex stop` will not clear it either: with no xray running it reports `xray is not running` and returns before disabling the proxy, so run `corvex start` (then `corvex stop`, if you wanted it off) to get back to a consistent state.
+**Killing a process leaves the system proxy enabled.** On macOS, run `corvex stop` even if xray has exited or its PID file is gone. With a valid `proxy.port`, Corvex checks all local network services, including disabled ones, without needing a default route. It switches off only enabled SOCKS, HTTP and HTTPS proxies pointing to `127.0.0.1` and that port. Use the same `--settings` file as at startup. If no proxy matches and xray is absent, the command reports that xray is not running. You can retry after an authorization failure.
 
 In practice an orphan is usually *not* the process serving your port — two xray instances cannot both bind it, which is why a failed `start` reporting a port conflict means the orphan holds it and the tracked process never came up. Killing the orphan there frees the port with nothing to interrupt. `sudo corvex stop` remains the right command for a tracked process, precisely because it disables the proxy as well.
 

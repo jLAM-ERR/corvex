@@ -108,8 +108,7 @@ case "$OS" in
   Darwin)
     case "$ARCH" in
       arm64) XRAY_ASSET="Xray-macos-arm64-v8a.zip" ;;
-      x86_64) XRAY_ASSET="Xray-macos-64.zip" ;;
-      *) unsupported_platform "macOS architecture ${ARCH} (corvex install.sh supports arm64 and x86_64)" ;;
+      *) unsupported_platform "macOS architecture ${ARCH} (Apple Silicon required, use a native arm64 shell)" ;;
     esac
     ;;
   Linux)
@@ -144,7 +143,13 @@ fi
 VERSION="${TAG#v}"
 
 case "$OS" in
-  Darwin) CORVEX_ASSET="corvex-${VERSION}-darwin-universal.tar.gz" ;;
+  Darwin)
+    CORVEX_ASSET="corvex-${VERSION}-darwin-arm64.tar.gz"
+    # main can advance before the new tag is published.
+    if grep -Fq "corvex-${VERSION}-darwin-universal.tar.gz" "${WORKDIR}/release.json"; then
+      CORVEX_ASSET="corvex-${VERSION}-darwin-universal.tar.gz"
+    fi
+    ;;
   Linux) CORVEX_ASSET="corvex-${VERSION}-linux-x86_64.tar.gz" ;;
 esac
 

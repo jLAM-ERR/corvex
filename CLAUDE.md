@@ -27,7 +27,7 @@ subdirectories a test creates underneath it need `create_dir_restricted` for
 the same reason, not `create_dir_all`.
 
 The toolchain is pinned in `rust-toolchain.toml` (1.97.1, `minimal` profile,
-rustfmt + clippy, plus the three cross targets the release workflow builds).
+rustfmt + clippy, plus the Linux musl target the release workflow builds).
 Alpine's packaged rustfmt disagreed with the Mac's, so `cargo fmt --check`
 passed or failed depending on where it ran. `ralphex-rust.Dockerfile` is the
 matching container — the stock ralphex image ships Go, not Rust:
@@ -41,7 +41,7 @@ process-tracking tests fail without it.
 
 ```bash
 cargo run -- start                              # Load corvex.json, resolve server, start
-cargo run -- stop                               # Stop xray first; system proxy is disabled (+ AWG stopped) only if the stop succeeded
+cargo run -- stop                               # Stop xray and disable proxy; macOS also clears matching proxies without a PID
 cargo run -- restart                            # Full stop + start: restarts xray, re-applies system proxy
 cargo run -- reload                             # Validate config, send SIGHUP
 cargo run -- status                             # Show engine type, xray process, ports, proxy settings

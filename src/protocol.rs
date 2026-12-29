@@ -487,31 +487,29 @@ pub fn params_from_outbound(outbound: &serde_json::Value, name: &str) -> Result<
             let settings = outbound
                 .get("settings")
                 .context("vless outbound missing 'settings'")?;
-            let vnext = settings
-                .get("vnext")
-                .and_then(|v| v.as_array())
-                .and_then(|a| a.first())
-                .context("vless outbound missing settings.vnext[0]")?;
-            params.host = vnext
+            // Newer panels put both endpoint and user fields directly in settings.
+            let (server, user) = if let Some(vnext) = settings.get("vnext") {
+                let server = vnext
+                    .get(0)
+                    .context("vless outbound missing settings.vnext[0]")?;
+                let user = server
+                    .pointer("/users/0")
+                    .context("vless outbound missing vnext[0].users[0]")?;
+                (server, user)
+            } else {
+                (settings, settings)
+            };
+            params.host = server
                 .get("address")
                 .and_then(|a| a.as_str())
-                .context("vless outbound missing vnext[0].address")?
+                .context("vless outbound missing settings.vnext or flat address")?
                 .to_string();
-            params.port = extract_port(
-                vnext
-                    .get("port")
-                    .context("vless outbound missing vnext[0].port")?,
-            )
-            .context("vless outbound has invalid vnext[0].port")?;
-            let user = vnext
-                .get("users")
-                .and_then(|u| u.as_array())
-                .and_then(|a| a.first())
-                .context("vless outbound missing vnext[0].users[0]")?;
+            params.port = extract_port(server.get("port").context("vless outbound missing port")?)
+                .context("vless outbound has invalid port")?;
             params.uuid = user
                 .get("id")
                 .and_then(|i| i.as_str())
-                .context("vless outbound missing users[0].id")?
+                .context("vless outbound missing id")?
                 .to_string();
             params.encryption = user
                 .get("encryption")
@@ -622,7 +620,7 @@ pub fn params_from_outbound(outbound: &serde_json::Value, name: &str) -> Result<
                 .context("shadowsocks outbound missing servers[0].password")?
                 .to_string();
         }
-        other => bail!("unsupported outbound protocol: {other}"),
+        _ => bail!("unsupported outbound protocol"),
     }
 
     let stream = outbound.get("streamSettings");
@@ -737,7 +735,7 @@ pub fn params_from_outbound(outbound: &serde_json::Value, name: &str) -> Result<
                     .to_string();
             }
         }
-        other => bail!("unsupported network type: {other}"),
+        _ => bail!("unsupported network type in streamSettings.network"),
     }
 
     Ok(params)
@@ -1720,6 +1718,26 @@ mod tests {
             "settings": build_outbound_settings(params),
             "streamSettings": build_stream_settings(params),
         })
+    }
+
+    #[test]
+    fn flat_vless_settings_match_nested_settings() {
+        let mut outbound = serde_json::json!({
+            "protocol": "vless",
+            "settings": {"address":"example.org","port":443,"id":"u","flow":"vision","encryption":"none"},
+            "streamSettings": {"network":"grpc","security":"tls","grpcSettings":{"serviceName":"svc"}}
+        });
+        let params = params_from_outbound(&outbound, "test").unwrap();
+        assert_eq!(params.host, "example.org");
+        assert_eq!(params.port, 443);
+        assert_eq!(params.uuid, "u");
+        assert_eq!(params.flow, "vision");
+        assert_eq!(params.service_name, "svc");
+
+        outbound["settings"]["vnext"] = serde_json::json!([]);
+        assert!(params_from_outbound(&outbound, "test").is_err());
+        outbound["settings"] = serde_json::json!({"address":"example.org","port":443});
+        assert!(params_from_outbound(&outbound, "test").is_err());
     }
 
     #[test]

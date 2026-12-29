@@ -60,8 +60,6 @@ RUN apk add --no-cache build-base pkgconf curl ca-certificates procps-ng \
 		-c rustfmt,clippy \
 	&& rm /tmp/rustup-init \
 	&& rustup target add \
-		aarch64-apple-darwin \
-		x86_64-apple-darwin \
 		x86_64-unknown-linux-musl \
 	&& chmod -R a+w "$CARGO_HOME" \
 	&& rustc --version && cargo --version && rustfmt --version && cargo clippy --version
