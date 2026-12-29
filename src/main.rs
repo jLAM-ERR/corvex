@@ -1296,19 +1296,8 @@ fn cmd_stop_inner<W: std::io::Write>(
         let changed = plat
             .disable_matching_proxies("127.0.0.1", port)
             .with_context(|| format!("failed to clean up system proxies for 127.0.0.1:{port}"))?;
-        if stopped.is_err() {
-            if !changed {
-                return stopped;
-            }
-            info!(
-                "{}",
-                phase_line("stop: stale proxy disabled", "", cleanup.elapsed())
-            );
-            writeln!(
-                out,
-                "xray is not running; disabled matching system proxies for 127.0.0.1:{port}"
-            )?;
-            return Ok(());
+        if stopped.is_err() && !changed {
+            return stopped;
         }
         if !changed {
             warn!("stop: no enabled system proxy matched 127.0.0.1:{port}");
@@ -1338,6 +1327,18 @@ fn cmd_stop_inner<W: std::io::Write>(
     );
     stop_awg_if_running(config);
     info!("{}", phase_line("stop complete", "", started.elapsed()));
+
+    #[cfg(target_os = "macos")]
+    if let (Err(_), Some(port)) = (stopped, port) {
+        writeln!(
+            out,
+            "no tracked xray process; disabled matching system proxies for 127.0.0.1:{port}"
+        )?;
+        for line in xray::orphan_lines(&survivors, &current_user()) {
+            writeln!(out, "{}", line.yellow())?;
+        }
+        return Ok(());
+    }
 
     let lines = stop_outcome_lines(&survivors, &current_user());
     if survivors.is_empty() {
@@ -2053,9 +2054,10 @@ mod tests {
         assert!(format!("{error:#}").contains("disable_proxy failed"));
         plat.fail_disable_proxy = false;
         super::cmd_stop_inner(&config, &plat, &mut output).unwrap();
-        assert!(String::from_utf8(output)
-            .unwrap()
-            .contains("127.0.0.1:21080"));
+        let message = String::from_utf8(output).unwrap();
+        assert!(message.contains("no tracked xray process"));
+        assert!(message.contains("127.0.0.1:21080"));
+        assert!(!message.contains("corvex stopped!"));
         plat.matching_proxy = false;
         assert!(super::cmd_stop_inner(&config, &plat, &mut Vec::new()).is_err());
         assert_eq!(
