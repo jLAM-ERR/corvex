@@ -1,5 +1,4 @@
 use crate::protocol::{params_from_outbound, ProxyParams};
-use log::debug;
 use serde_json::Value;
 
 /// This format is a JSON array of complete xray configs, one per server. It is
@@ -15,24 +14,39 @@ pub struct ServerEntry {
 /// xray configs, one per server. Returns `None` when the body does not match
 /// this format (base64, a JSON object, or an array whose entries lack
 /// `outbounds`), so callers can fall through to the plain base64 path.
-pub fn parse_json_subscription(body: &str) -> Option<Vec<ServerEntry>> {
-    let value: Value = serde_json::from_str(body).ok()?;
-    let array = value.as_array()?;
-
-    // Structural check: every element must be an object carrying an
-    // "outbounds" array. `Value::get` returns None for non-object values, so
-    // this also rejects arrays of non-objects and non-array "outbounds".
-    if !array
-        .iter()
-        .all(|entry| entry.get("outbounds").and_then(|o| o.as_array()).is_some())
-    {
+pub fn parse_json_subscription(
+    body: &str,
+    mut report: impl FnMut(&str),
+) -> Option<Vec<ServerEntry>> {
+    // Base64 is a normal alternative. Only diagnose JSON-looking bodies here.
+    if !body.trim_start().starts_with(['[', '{']) {
         return None;
     }
-    // Empty top-level array matches the format vacuously and yields Some(vec![]);
-    // the caller (Task 7) treats an all-sources-empty result as "no servers found".
+    let value: Value = serde_json::from_str(body)
+        .map_err(|error| {
+            report(&format!(
+                "invalid JSON at line {}, column {} ({:?})",
+                error.line(),
+                error.column(),
+                error.classify()
+            ));
+        })
+        .ok()?;
+    let Some(array) = value.as_array() else {
+        report("expected a JSON array at the root");
+        return None;
+    };
+
+    if let Some(index) = array
+        .iter()
+        .position(|entry| !entry["outbounds"].is_array())
+    {
+        report(&format!("$[{index}].outbounds: expected an array"));
+        return None;
+    }
 
     let mut entries = Vec::new();
-    for entry in array {
+    for (index, entry) in array.iter().enumerate() {
         let name = entry.get("remarks").and_then(|r| r.as_str()).unwrap_or("");
         let outbound = match entry
             .get("outbounds")
@@ -41,7 +55,7 @@ pub fn parse_json_subscription(body: &str) -> Option<Vec<ServerEntry>> {
         {
             Some(ob) => ob,
             None => {
-                debug!("json subscription entry has no outbounds[0], skipping");
+                report(&format!("$[{index}].outbounds[0]: missing, skipping entry"));
                 continue;
             }
         };
@@ -49,7 +63,7 @@ pub fn parse_json_subscription(body: &str) -> Option<Vec<ServerEntry>> {
         let params = match params_from_outbound(outbound, name) {
             Ok(p) => p,
             Err(e) => {
-                debug!("json subscription entry outbound could not be parsed, skipping: {e}");
+                report(&format!("$[{index}].outbounds[0]: {e}, skipping entry"));
                 continue;
             }
         };
@@ -105,6 +119,27 @@ fn harvest_direct_rules(entry: &Value) -> (Vec<String>, Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn parse_json_subscription(body: &str) -> Option<Vec<ServerEntry>> {
+        super::parse_json_subscription(body, |_| {})
+    }
+
+    #[test]
+    fn diagnostics_locate_errors_without_echoing_input() {
+        let mut messages = Vec::new();
+        let mut report = |message: &str| messages.push(message.to_owned());
+        super::parse_json_subscription("dmxlc3M6Ly9leGFtcGxl", &mut report);
+        super::parse_json_subscription("[\n  }", &mut report);
+        super::parse_json_subscription(
+            r#"[{"outbounds":[]},{"outbounds":[{"protocol":"secret"}]},{"outbounds":[{"protocol":"vless","settings":{"address":"secret","port":443}}]}]"#,
+            &mut report,
+        );
+        assert_eq!(messages.len(), 4);
+        assert!(messages[3].contains("$[2].outbounds[0]: vless outbound missing id"));
+        assert!(messages[0].contains("line 2, column 3"));
+        assert!(messages[1].contains("$[0].outbounds[0]"));
+        assert!(messages[2].contains("$[1].outbounds[0]"));
+        assert!(messages.iter().all(|message| !message.contains("secret")));
+    }
 
     // Sanitized fixture mirroring a real panel response shape: an array
     // of complete xray configs, one per server. Placeholder uuids/hosts only.

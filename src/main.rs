@@ -39,7 +39,7 @@ struct Cli {
 enum Commands {
     /// Start xray and enable system proxy
     Start,
-    /// Stop xray, then disable system proxy
+    /// Stop xray and disable system proxy (macOS also clears matching stale proxies)
     Stop,
     /// Validate config and reload xray
     Reload,
@@ -553,7 +553,12 @@ fn cmd_start(config: &Config, plat: &impl Platform) -> anyhow::Result<()> {
                         "{}",
                         subscription_download_line(url, body.len(), download_started.elapsed())
                     );
-                    if let Some(entries) = jsonsubs::parse_json_subscription(&body) {
+                    if let Some(entries) = jsonsubs::parse_json_subscription(&body, |reason| {
+                        warn!(
+                            "{}",
+                            subscription_progress_message(url, &format!("JSON parser: {reason}"))
+                        );
+                    }) {
                         debug!(
                             "{}",
                             subscription_progress_message(
@@ -574,6 +579,14 @@ fn cmd_start(config: &Config, plat: &impl Platform) -> anyhow::Result<()> {
                         xray_uris.extend(supported);
                         // Collect vpn:// URIs separately (handled by AWG engine)
                         vpn_uris.extend(uris.into_iter().filter(|u| u.starts_with("vpn://")));
+                    } else if !body.trim_start().starts_with(['[', '{']) {
+                        warn!(
+                            "{}",
+                            subscription_progress_message(
+                                url,
+                                "subscription parser: failed to decode base64 or UTF-8"
+                            )
+                        );
                     }
                 }
                 Err(e) => {
@@ -1238,15 +1251,76 @@ fn cmd_stop_inner<W: std::io::Write>(
     plat: &impl Platform,
     out: &mut W,
 ) -> anyhow::Result<()> {
-    // Resolve the network service first: detection is read-only, so a
-    // detection failure aborts before anything is touched. Then stop xray;
-    // if that fails for any reason (not running, owned by another user, ...),
-    // the system proxy and the AWG tunnel likewise stay untouched, so a
-    // failed stop never half-tears-down a working setup.
-    let service = plat.detect_active_service()?;
+    let started = std::time::Instant::now();
+    info!("stop: resolving system proxy settings");
+    #[cfg(target_os = "macos")]
+    let port = settings::load(&config.corvex_settings)
+        .ok()
+        .and_then(|settings| settings.proxy)
+        .map(|proxy| proxy.port)
+        .filter(|port| *port >= 1024);
+    #[cfg(not(target_os = "macos"))]
+    let port: Option<u16> = None;
 
-    debug!("stopping xray");
-    xray::stop(config)?;
+    // Legacy installs without settings still need read-only service detection
+    // before stopping Xray. Configured macOS proxies can be found offline.
+    let service = if port.is_none() {
+        Some(plat.detect_active_service()?)
+    } else {
+        None
+    };
+
+    info!(
+        "{}",
+        phase_line("stop: stopping xray", "", started.elapsed())
+    );
+    let stopped = xray::stop(config);
+    if let Err(error) = &stopped {
+        if port.is_none()
+            || !matches!(
+                error.downcast_ref::<xray::XrayError>(),
+                Some(xray::XrayError::NotRunning)
+            )
+        {
+            return stopped;
+        }
+    }
+
+    let cleanup = std::time::Instant::now();
+    info!(
+        "{}",
+        phase_line("stop: checking system proxy", "", started.elapsed())
+    );
+    #[cfg(target_os = "macos")]
+    if let Some(port) = port {
+        let changed = plat
+            .disable_matching_proxies("127.0.0.1", port)
+            .with_context(|| format!("failed to clean up system proxies for 127.0.0.1:{port}"))?;
+        if stopped.is_err() {
+            if !changed {
+                return stopped;
+            }
+            info!(
+                "{}",
+                phase_line("stop: stale proxy disabled", "", cleanup.elapsed())
+            );
+            writeln!(
+                out,
+                "xray is not running; disabled matching system proxies for 127.0.0.1:{port}"
+            )?;
+            return Ok(());
+        }
+        if !changed {
+            warn!("stop: no enabled system proxy matched 127.0.0.1:{port}");
+        }
+    }
+    if let Some(service) = service {
+        plat.disable_proxy(&service)?;
+    }
+    info!(
+        "{}",
+        phase_line("stop: proxy check complete", "", cleanup.elapsed())
+    );
 
     // The tracked process is gone (xray::stop just removed the PID file), so
     // any managed process still in `ps` is an orphan `stop` cannot reach -
@@ -1258,11 +1332,12 @@ fn cmd_stop_inner<W: std::io::Write>(
         None,
     );
 
-    debug!("disabling system proxy");
-    plat.disable_proxy(&service)?;
-
-    // Also stop any AWG tunnel left running from a previous session
+    info!(
+        "{}",
+        phase_line("stop: checking AWG", "", started.elapsed())
+    );
     stop_awg_if_running(config);
+    info!("{}", phase_line("stop complete", "", started.elapsed()));
 
     let lines = stop_outcome_lines(&survivors, &current_user());
     if survivors.is_empty() {
@@ -1653,6 +1728,8 @@ mod tests {
         calls: RefCell<Vec<String>>,
         fail_detect_active_service: bool,
         fail_disable_proxy: bool,
+        #[cfg(target_os = "macos")]
+        matching_proxy: bool,
         pid_file_must_be_gone: Option<std::path::PathBuf>,
         resolvers: Vec<ResolverEntry>,
         next_hops: BTreeMap<String, NextHop>,
@@ -1719,6 +1796,16 @@ mod tests {
                 anyhow::bail!("disable_proxy failed (test)");
             }
             Ok(())
+        }
+
+        #[cfg(target_os = "macos")]
+        fn disable_matching_proxies(&self, host: &str, port: u16) -> anyhow::Result<bool> {
+            self.record("check_endpoint");
+            assert_eq!((host, port), ("127.0.0.1", 21080));
+            if self.matching_proxy {
+                self.disable_proxy("Ethernet")?;
+            }
+            Ok(self.matching_proxy)
         }
 
         fn proxy_status(&self, _service: &str) -> anyhow::Result<ProxyStatus> {
@@ -1802,9 +1889,7 @@ mod tests {
     // Note on coverage: the motivating NotPermitted case (xray owned by
     // another user, EPERM on SIGTERM) cannot be exercised in a unit test
     // without a root-owned process; it is covered by manual verification
-    // (see the plan's Post-Completion section). Every `xray::stop` error
-    // takes the same early-return path in `cmd_stop` as the NotRunning case
-    // below.
+    // (see the plan's Post-Completion section). Only NotRunning permits recovery.
 
     /// A fake token, never a real one: pushed through the start path's log lines
     /// and asserted absent, so a line that forgets `redact_url` fails the suite
@@ -1950,10 +2035,62 @@ mod tests {
         );
     }
 
-    /// Regression test: a failed stop (here: xray not running) must not touch
-    /// the system proxy at all — previously the proxy was disabled first.
-    /// Read-only service detection runs before the stop and is allowed; the
-    /// mutating `disable_proxy` must never be reached.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn stop_recovers_offline_without_pid_using_current_settings() {
+        let dir = crate::config::test_tempdir();
+        let mut config = temp_config(dir.path(), "xray");
+        config.corvex_settings = dir.path().join("custom.json");
+        std::fs::write(&config.corvex_settings, r#"{"proxy":{"port":21080}}"#).unwrap();
+        let mut plat = RecordingPlatform {
+            fail_detect_active_service: true,
+            matching_proxy: true,
+            fail_disable_proxy: true,
+            ..Default::default()
+        };
+        let mut output = Vec::new();
+        let error = super::cmd_stop_inner(&config, &plat, &mut output).unwrap_err();
+        assert!(format!("{error:#}").contains("disable_proxy failed"));
+        plat.fail_disable_proxy = false;
+        super::cmd_stop_inner(&config, &plat, &mut output).unwrap();
+        assert!(String::from_utf8(output)
+            .unwrap()
+            .contains("127.0.0.1:21080"));
+        plat.matching_proxy = false;
+        assert!(super::cmd_stop_inner(&config, &plat, &mut Vec::new()).is_err());
+        assert_eq!(
+            *plat.calls.borrow(),
+            [
+                "check_endpoint",
+                "disable_proxy",
+                "check_endpoint",
+                "disable_proxy",
+                "check_endpoint"
+            ]
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn stop_running_xray_offline_cleans_up_after_exit() {
+        let dir = crate::config::test_tempdir();
+        let mut config = temp_config(dir.path(), "sleep");
+        config.corvex_settings = dir.path().join("custom.json");
+        std::fs::write(&config.corvex_settings, r#"{"proxy":{"port":21080}}"#).unwrap();
+        let plat = RecordingPlatform {
+            fail_detect_active_service: true,
+            matching_proxy: true,
+            pid_file_must_be_gone: Some(config.xray_pid_file.clone()),
+            ..Default::default()
+        };
+        let reaper = spawn_fake_xray(&config);
+        let result = super::cmd_stop_inner(&config, &plat, &mut Vec::new());
+        reaper.join().unwrap();
+        result.unwrap();
+        assert_eq!(*plat.calls.borrow(), ["check_endpoint", "disable_proxy"]);
+    }
+
+    // Without a configured endpoint a missing PID never authorizes cleanup.
     #[test]
     fn test_cmd_stop_without_running_xray_never_touches_proxy() {
         let dir = crate::config::test_tempdir();

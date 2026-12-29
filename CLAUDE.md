@@ -41,7 +41,7 @@ process-tracking tests fail without it.
 
 ```bash
 cargo run -- start                              # Load corvex.json, resolve server, start
-cargo run -- stop                               # Stop xray first; system proxy is disabled (+ AWG stopped) only if the stop succeeded
+cargo run -- stop                               # Stop xray and disable proxy; macOS also clears matching proxies without a PID
 cargo run -- restart                            # Full stop + start: restarts xray, re-applies system proxy
 cargo run -- reload                             # Validate config, send SIGHUP
 cargo run -- status                             # Show engine type, xray process, ports, proxy settings
