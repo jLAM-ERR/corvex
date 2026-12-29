@@ -86,7 +86,7 @@ jobs:
           rustup target add aarch64-apple-darwin
           cargo build --locked --release --target aarch64-apple-darwin
           binary="target/aarch64-apple-darwin/release/${BINARY_NAME}"
-          lipo -verify_arch arm64 "$binary"
+          lipo "$binary" -verify_arch arm64
           tar -czf "${BINARY_NAME}-darwin-arm64.tar.gz" -C "$(dirname "$binary")" "${BINARY_NAME}"
 
       - name: Upload Apple Silicon binary
@@ -211,7 +211,7 @@ jobs:
             -output dist/${BINARY_NAME}
           file dist/${BINARY_NAME}
           lipo -info dist/${BINARY_NAME}
-          lipo -verify_arch arm64 x86_64 dist/${BINARY_NAME}
+          lipo "dist/${BINARY_NAME}" -verify_arch arm64 x86_64
 
       - name: Package
         run: |
