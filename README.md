@@ -34,7 +34,7 @@ The script needs `curl` and `tar`; `unzip` is required only when it has to insta
 
 ### Supported platforms
 
-`install.sh` supports macOS (arm64, x86_64) and Linux (x86_64). On Windows, download the release zip from [Releases](https://github.com/jLAM-ERR/corvex/releases) manually. corvex itself runs on macOS, Linux, and Windows.
+`install.sh` supports macOS (Apple Silicon only) and Linux (x86_64). On Windows, download the release zip from [Releases](https://github.com/jLAM-ERR/corvex/releases) manually. corvex itself runs on macOS, Linux, and Windows.
 
 ### Installation from source
 

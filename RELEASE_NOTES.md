@@ -1,5 +1,9 @@
 # Corvex v0.7.1 Release Notes
 
+## macOS builds
+
+Starting with v0.7.1, the macOS download is `corvex-0.7.1-darwin-arm64.tar.gz` for Apple Silicon. Intel Mac users can use the universal binary from v0.7.0.
+
 ## Subscription fixes
 
 - Corvex now reads VLESS profiles that put the server address, port and user ID directly in `settings`. The nested `vnext` format remains supported.
