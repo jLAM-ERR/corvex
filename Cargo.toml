@@ -1,6 +1,6 @@
 [package]
 name = "corvex"
-version = "0.7.1"
+version = "0.8.0"
 edition = "2021"
 
 [dependencies]
@@ -17,6 +17,7 @@ rand = "0.9"
 json_comments = "0.2.2"
 log = "0.4"
 env_logger = "0.11"
+jiff = "0.2"
 tempfile = "3"
 
 [target.'cfg(unix)'.dependencies]

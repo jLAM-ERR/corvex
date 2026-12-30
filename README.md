@@ -117,24 +117,28 @@ corvex writes its own log to `$XDG_STATE_HOME/corvex/corvex.log` (`%LOCALAPPDATA
 
 The location is not configurable. A `log.corvex.path` key in `corvex.json` parses without complaint but is ignored; corvex always writes the path above.
 
+Corvex uses the local system time zone in both the terminal and the log file. Each timestamp includes milliseconds and the numeric UTC offset. Xray inherits the system time zone and keeps its own log format.
+
 The default level is `info`, so a `start` narrates what it is doing and how long each phase took. This matters when a start is slow or fails: it used to print nothing at all between "invoked" and "failed", which made a stalled subscription download and a stalled server sweep look identical.
 
 ```
-2026-08-24T09:12:03Z [INFO] settings loaded: /home/you/.config/corvex/corvex.json (2ms)
-2026-08-24T09:12:03Z [INFO] subscription https://panel.example/<redacted>: downloading
-2026-08-24T09:12:04Z [INFO] subscription downloaded: 4821 bytes from https://panel.example/<redacted> (612ms)
-2026-08-24T09:12:04Z [INFO] subscription candidates: 12 json entries, 0 xray uris, 0 vpn uris (615ms)
-2026-08-24T09:12:04Z [INFO] candidate 1/12 example.net:443: testing
-2026-08-24T09:12:07Z [INFO] candidate 1/12 example.net:443: alive (284.31ms)
-2026-08-24T09:12:07Z [INFO] engine selected: xray (json subscription entry)
-2026-08-24T09:12:08Z [INFO] xray started: PID 40321 (1.03s)
-2026-08-24T09:12:09Z [INFO] proxy applied: Wi-Fi -> 127.0.0.1:21080 (1.02s)
-2026-08-24T09:12:09Z [INFO] start complete (6.29s)
+2026-08-24T12:12:03.002+03:00 [INFO] settings loaded: /home/you/.config/corvex/corvex.json (2ms)
+2026-08-24T12:12:03.003+03:00 [INFO] subscription https://panel.example/<redacted>: downloading
+2026-08-24T12:12:04.415+03:00 [INFO] subscription downloaded: 4821 bytes from https://panel.example/<redacted> (612ms)
+2026-08-24T12:12:04.418+03:00 [INFO] subscription candidates: 12 json entries, 0 xray uris, 0 vpn uris (615ms)
+2026-08-24T12:12:04.419+03:00 [INFO] candidate 1/12 example.net:443: testing
+2026-08-24T12:12:07.241+03:00 [INFO] candidate 1/12 example.net:443: alive (284.31ms)
+2026-08-24T12:12:07.242+03:00 [INFO] engine selected: xray (json subscription entry)
+2026-08-24T12:12:08.272+03:00 [INFO] xray started: PID 40321 (1.03s)
+2026-08-24T12:12:09.291+03:00 [INFO] proxy applied: Wi-Fi -> 127.0.0.1:21080 (1.02s)
+2026-08-24T12:12:09.292+03:00 [INFO] start complete (6.29s)
 ```
 
 **Subscription URLs are never written in full.** Panels put the access token in the URL path (`https://panel.example/sub/<TOKEN>`), so every line that mentions a subscription — success, progress, and failure alike — keeps the scheme and host and replaces userinfo, path, query and fragment with `<redacted>`. A URL corvex cannot parse is rendered as `<redacted>` alone rather than echoed back.
 
 **Levels.** `CORVEX_DEBUG=1`, or `"log": { "corvex": { "debug": true } }` in `corvex.json`, raises the level to `debug`. `RUST_LOG` overrides both. Note that `RUST_LOG=warn corvex start` is now *quieter* than the old default, not equal to it: the server-testing progress lines used to print unconditionally and now go through the log level like everything else.
+
+With debug logging enabled, temporary Xray processes write their raw output directly to stdout and stderr during tunnel checks. These lines can contain private subscription data. Corvex excludes them from `corvex.log`.
 
 **Rotation.** Once `corvex.log` passes 5 MB it is renamed to `corvex.log.1`, replacing any previous `.1`. One past generation is kept; there is no compression and no dated archive.
 
@@ -222,19 +226,23 @@ Provide either `uri` (connect to a specific server) or `subs-url` (auto-discover
 
 Subscription panels commonly content-negotiate on the `User-Agent` header: an unknown or missing UA (plain `curl`, or corvex without this setting) can get a filtered or broken response instead of the real subscription. `subs-user-agent` sets the UA corvex sends when downloading `subs-url`/`file-url`; it defaults to `"v2rayNG/1.10.2"`, which reliably yields a plain base64 response from most panels. `subs-headers` adds extra request headers some panels require (e.g. `X-Hwid`, `X-Device-Os`, `X-Ver-Os`, `X-Device-Model`). A `User-Agent` key inside `subs-headers` (case-insensitive) wins over `subs-user-agent`.
 
-### JSON-array subscription format
+### JSON subscription profiles
 
-Some panels serve a JSON-array response instead of base64: a JSON array of complete xray configs, one per server (there are no URIs to parse in this format). This is the format panels serve to mobile clients such as Happ. corvex auto-detects it and extracts server candidates directly from the JSON — health-checked the same way as URI-based candidates. No extra configuration is needed beyond `subs-user-agent`/`subs-headers` (the panel decides which format to serve based on those).
+A subscription can return one Xray JSON object or an array of complete profiles. Corvex starts from each downloaded object, retaining its outbounds, transport options, DNS, balancers, observatory, tag references and unknown extensions. This also applies to protocols and settings introduced after Corvex was released. The installed Xray version must support the supplied configuration. Base64 URI lists and individual URIs still use Corvex's URI parser.
+
+Corvex probes each candidate through a temporary loopback SOCKS port. The probe's first rule sends TCP from this SOCKS inbound to the candidate’s actual outbound tag, including a selected backup, so a direct rule cannot make a broken tunnel look healthy. The probe leaves dependencies such as `dialerProxy` intact. The saved configuration keeps its own routing order and balancer behavior. Both the probe and the daemon honor `XRAY_LOCATION_ASSET`; when unset, they use `/usr/local/share/xray` only if both `geoip.dat` and `geosite.dat` are there.
+
+The first JSON profile starts immediately. Every 150 ms another can join, up to three concurrent probes. A failed or slow result frees its slot immediately. Corvex takes the first successful HTTP probe at or below 3 seconds, stops and reaps the remaining temporary Xray processes, and removes their config files. The HTTP timeout remains 10 seconds. URI checks retain their original sequential order.
+
+On `start` or `restart`, the winning profile replaces the old file, dropping credentials and routes from the previous profile. If a final catch-all TCP rule uses a single balancer selecting the first outbound, Corvex can also try its explicitly tagged fallback after the primary profiles. When that fallback wins, rules targeting that pool use the fallback outbound. `reload` only validates the saved file and sends SIGHUP.
+
+**Use a trusted subscription provider.** A complete profile controls the configuration passed to Xray, including its DNS, transport dependencies and extension fields, which may reference local resources. Corvex sets the local SOCKS endpoint to `127.0.0.1:proxy.port` with no authentication and UDP enabled, retaining its tag, sniffing and extra settings. Other panel inbounds are excluded to avoid opening additional ports or creating tunnel devices. Access and error log destinations come from Corvex. An explicit local `log.xray.loglevel` overrides the panel level. Configured corporate DNS takes precedence over discovered mappings, followed by the panel's DNS servers.
 
 ### Merging subscription routing rules (`routes.merge-subs`)
 
-JSON-array subscriptions can carry their own routing rules, including domains/IPs the panel routes `direct` (bypassing the tunnel). When `routes.merge-subs: true`, corvex merges the chosen subscription entry's direct-routing domains and IPs into its own routing. Default is `false`.
+Loopback and private addresses go directly through a local freedom outbound first. Corporate DNS and local `corporate-traffic` and `proxy-traffic` rules precede panel rules. Corvex keeps panel routing conditions together so, for example, a rule limited to one protocol cannot turn into a general domain bypass.
 
-**This setting is transitional.** Merging is expected to become the default behavior in a future release, at which point `routes.merge-subs` will be removed. For now it stays opt-in (default off) — see the security warning below.
-
-**Security warning:** turning this on means whoever controls the subscription can route the domains/IPs it lists OUTSIDE the tunnel — only enable it for a subscription provider you trust with that decision. Local `proxy-traffic` entries always win over subscription domains (so you can force a domain back through the tunnel regardless of what the subscription says), and the loopback/RFC1918 direct rule can never be displaced by a merge.
-
-Merged rules are baked into `config.json` at `start`/`restart` time, when corvex re-downloads and re-resolves the subscription. `reload` only re-validates the existing `config.json` and sends SIGHUP — it does not re-download subscriptions, so a change in the subscription's rules takes effect on the next `start`/`restart`, not on `reload`.
+By default, Corvex filters panel rules targeting a freedom outbound. With `routes.merge-subs: true`, these rules can send traffic **outside the proxy**. This option is not a sandbox for a malicious Xray profile.
 
 ### Routing entries format
 
@@ -289,12 +297,14 @@ AmneziaWG is an optional alternative engine and corvex never installs it. **If y
 
 ## macOS privilege escalation
 
-Setting the system proxy on macOS requires admin privileges. When running without `sudo`, corvex shows a native macOS authorization dialog via `osascript`. Enabling the proxy takes six `networksetup` calls and disabling it takes three; corvex applies each group inside a single `osascript` invocation, so you are asked **once** per command, not once per `networksetup` call.
+On macOS, `start` and `restart` read the selected network service’s SOCKS, HTTP, and HTTPS proxy settings without requesting admin privileges. If all three are already enabled on `127.0.0.1` at the configured `proxy.port` with proxy authentication explicitly off, Corvex skips the writes and the password prompt. The first mismatch or uncertain result stops the check and triggers the usual setup.
 
-- `corvex start` / `corvex stop` — one dialog each, if not running as root
+Changing the system proxy on macOS requires admin privileges. When running without `sudo`, corvex shows a native macOS authorization dialog via `osascript`. Each `networksetup` setter enables its proxy when it writes the host and port. Corvex runs three setters in order (SOCKS, HTTP, HTTPS). Turning them off takes three state changes. When macOS requires authorization, Corvex groups the changes in a single `osascript` invocation, so you are asked **once** per command.
+
+- `corvex start` / `corvex stop` — at most one dialog each when changes are needed and you are not running as root
 - `sudo corvex start` — bypasses the dialog entirely
 - SSH (no GUI) — falls back to a clear error message suggesting `sudo`
-- Canceling the dialog — reports "Authorization denied". In the normal case nothing has been applied yet and the message says so, because the very first `networksetup` call is the one that asks for the password. If some commands had already gone through before the dialog appeared, the message says instead that earlier settings may already have been applied — corvex tracks the difference rather than promising the proxy is untouched.
+- Canceling the dialog — reports "Authorization denied". In the normal case nothing has been applied yet and the message says so, because the first `networksetup` write asks for the password. If some commands had already gone through before the dialog appeared, the message says instead that earlier settings may already have been applied — corvex tracks the difference rather than promising the proxy is untouched.
 
 **The dialog asks for a password and cannot offer Touch ID.** This is not a corvex setting. The dialog authorizes the system's `system.privilege.admin` right, which is password-only; there is no flag that adds biometrics to it. Touch ID would require corvex to elevate through `sudo` instead, which needs a terminal, excludes users who are not in `sudoers`, and depends on you enabling `pam_tid.so` in `/etc/pam.d/sudo_local` yourself. That trade is not currently worth it, so the single prompt is a password prompt.
 

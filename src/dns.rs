@@ -162,6 +162,39 @@ pub fn corporate_mappings_first(resolvers: &[ResolverEntry]) -> BTreeMap<String,
     mappings
 }
 
+/// Reuse Corvex's scoped resolver definitions for in-memory subscription
+/// profiles as well as URI / AWG configuration updates.
+pub fn corporate_entries(
+    mappings: &BTreeMap<String, String>,
+    direct: &str,
+) -> (Vec<serde_json::Value>, serde_json::Value) {
+    // Build DNS servers from corp mappings
+    let mut servers: Vec<serde_json::Value> = Vec::new();
+    for (domain, server) in mappings {
+        servers.push(serde_json::json!({
+            "address": server,
+            "port": 53,
+            "domains": [format!("domain:{domain}")],
+            "skipFallback": true,
+        }));
+    }
+
+    // Add corporate-dns routing rule (port 53) for all mapped domains
+    let mut domains: Vec<String> = mappings.keys().map(|d| format!("domain:{d}")).collect();
+    domains.sort();
+    domains.dedup();
+
+    let corp_dns_rule = serde_json::json!({
+        "ruleTag": "corporate-dns",
+        "port": 53,
+        "domain": domains,
+        "network": ["tcp", "udp"],
+        "outboundTag": direct,
+    });
+
+    (servers, corp_dns_rule)
+}
+
 /// Sync DNS mappings into xray config.json's dns.servers section.
 /// Each mapping becomes a DNS server entry with a domain matcher.
 ///
@@ -181,16 +214,7 @@ pub fn sync_to_config(
     let mut xray_config: serde_json::Value =
         serde_json::from_str(&content).context("Failed to parse xray config JSON")?;
 
-    // Build DNS servers from corp mappings
-    let mut servers: Vec<serde_json::Value> = Vec::new();
-    for (domain, server) in mappings {
-        servers.push(serde_json::json!({
-            "address": server,
-            "port": 53,
-            "domains": [format!("domain:{domain}")],
-            "skipFallback": true,
-        }));
-    }
+    let (mut servers, corp_dns_rule) = corporate_entries(mappings, "direct");
 
     // Merge with existing dns.servers (keep non-corp entries)
     if let Some(existing) = xray_config
@@ -213,19 +237,6 @@ pub fn sync_to_config(
         xray_config["dns"] = serde_json::json!({});
     }
     xray_config["dns"]["servers"] = serde_json::json!(servers);
-
-    // Add corporate-dns routing rule (port 53) for all mapped domains
-    let mut domains: Vec<String> = mappings.keys().map(|d| format!("domain:{d}")).collect();
-    domains.sort();
-    domains.dedup();
-
-    let corp_dns_rule = serde_json::json!({
-        "ruleTag": "corporate-dns",
-        "port": 53,
-        "domain": domains,
-        "network": ["tcp", "udp"],
-        "outboundTag": "direct",
-    });
 
     // Ensure routing.rules exists
     if xray_config.get("routing").is_none() {

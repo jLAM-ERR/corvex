@@ -119,7 +119,7 @@ pub fn subscription_agent_config() -> ureq::config::Config {
 /// failed fetch worth reading — survives intact. `Error` is `#[non_exhaustive]`,
 /// so the catch-all is load-bearing: a variant added by a future ureq is safe by
 /// default rather than leaky by default.
-fn describe_fetch_error(err: &ureq::Error) -> String {
+pub(crate) fn describe_fetch_error(err: &ureq::Error) -> String {
     match err {
         ureq::Error::StatusCode(code) => format!("http status {code}"),
         ureq::Error::HostNotFound => "host not found".to_string(),
@@ -159,7 +159,9 @@ fn describe_fetch_error(err: &ureq::Error) -> String {
 fn describe_io_error(err: &std::io::Error) -> String {
     match err.get_ref().and_then(|e| e.downcast_ref::<ureq::Error>()) {
         Some(inner) => describe_fetch_error(inner),
-        None => format!("io: {err}"),
+        None if err.raw_os_error().is_some() => format!("io: {err}"),
+        // SOCKS errors can carry arbitrary peer-controlled text.
+        None => format!("io: {:?}", err.kind()),
     }
 }
 
