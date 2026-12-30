@@ -523,16 +523,25 @@ pub(crate) fn start_failure_diagnostics(
 /// Directory where install.sh places geoip.dat/geosite.dat for non-brew setups.
 const INSTALLED_ASSET_DIR: &str = "/usr/local/share/xray";
 
-/// Decide whether to override XRAY_LOCATION_ASSET for the spawned xray process.
-/// Only applies when the env var is unset AND both geoip.dat and geosite.dat
-/// are present in the installer-managed asset dir, so brew/manual installs
-/// that already manage their own geo assets are left untouched, and a
-/// partially-populated dir doesn't get pointed to.
-fn asset_dir_override(env_set: bool, both_dat_files_exist: bool) -> Option<&'static str> {
-    if !env_set && both_dat_files_exist {
-        Some(INSTALLED_ASSET_DIR)
-    } else {
-        None
+/// Temporary checks and the managed daemon need the same geo data, even
+/// when only the subscription's routing rules reference geoip or geosite.
+pub(crate) fn run_command(binary: impl AsRef<std::ffi::OsStr>, config: &Path) -> Command {
+    let mut cmd = Command::new(binary);
+    cmd.args(["run", "-c"]).arg(config);
+    apply_asset_dir_override(
+        &mut cmd,
+        std::env::var_os("XRAY_LOCATION_ASSET").is_some(),
+        Path::new(INSTALLED_ASSET_DIR),
+    );
+    cmd
+}
+
+/// Never override an explicit asset path (including an empty value), or
+/// point a manual / Homebrew installation at a partially populated directory.
+fn apply_asset_dir_override(cmd: &mut Command, env_set: bool, assets: &Path) {
+    if !env_set && assets.join("geoip.dat").is_file() && assets.join("geosite.dat").is_file() {
+        debug!("setting XRAY_LOCATION_ASSET={}", assets.display());
+        cmd.env("XRAY_LOCATION_ASSET", assets);
     }
 }
 
@@ -885,21 +894,8 @@ pub fn start(config: &Config, port: Option<u16>) -> Result<i32> {
         .try_clone()
         .context("Failed to clone log file handle")?;
 
-    let mut cmd = Command::new(&xray_bin);
-    cmd.args(["run", "-c"])
-        .arg(&config.xray_config)
-        .stdout(log_file)
-        .stderr(log_stderr);
-
-    let both_dat_files_exist = Path::new(INSTALLED_ASSET_DIR).join("geoip.dat").is_file()
-        && Path::new(INSTALLED_ASSET_DIR).join("geosite.dat").is_file();
-    if let Some(dir) = asset_dir_override(
-        std::env::var_os("XRAY_LOCATION_ASSET").is_some(),
-        both_dat_files_exist,
-    ) {
-        debug!("setting XRAY_LOCATION_ASSET={}", dir);
-        cmd.env("XRAY_LOCATION_ASSET", dir);
-    }
+    let mut cmd = run_command(&xray_bin, &config.xray_config);
+    cmd.stdout(log_file).stderr(log_stderr);
 
     if let Some(port) = port {
         // A pre-existing listener would satisfy the readiness probe even if
@@ -1197,26 +1193,40 @@ mod tests {
     }
 
     #[test]
-    fn test_asset_dir_override_env_unset_both_dat_files_exist() {
+    fn asset_dir_override_requires_both_files_and_respects_the_parent_environment() {
+        let dir = crate::config::test_tempdir();
+        let assets = dir.path();
+        for geoip in [false, true] {
+            for geosite in [false, true] {
+                for (file, present) in [("geoip.dat", geoip), ("geosite.dat", geosite)] {
+                    if present {
+                        fs::write(assets.join(file), b"").unwrap();
+                    } else if assets.join(file).exists() {
+                        fs::remove_file(assets.join(file)).unwrap();
+                    }
+                }
+                for explicit in [None, Some(""), Some("/manual")] {
+                    let mut cmd = Command::new("xray");
+                    if let Some(value) = explicit {
+                        cmd.env("XRAY_LOCATION_ASSET", value);
+                    }
+                    apply_asset_dir_override(&mut cmd, explicit.is_some(), assets);
+                    let actual = cmd
+                        .get_envs()
+                        .find(|(k, _)| *k == "XRAY_LOCATION_ASSET")
+                        .and_then(|(_, v)| v);
+                    let expected = explicit
+                        .map(std::ffi::OsStr::new)
+                        .or_else(|| (geoip && geosite).then_some(assets.as_os_str()));
+                    assert_eq!(actual, expected);
+                }
+            }
+        }
+        let cmd = run_command("xray", Path::new("config with spaces.json"));
         assert_eq!(
-            asset_dir_override(false, true),
-            Some("/usr/local/share/xray")
+            cmd.get_args().collect::<Vec<_>>(),
+            ["run", "-c", "config with spaces.json"]
         );
-    }
-
-    #[test]
-    fn test_asset_dir_override_env_unset_dat_files_missing() {
-        assert_eq!(asset_dir_override(false, false), None);
-    }
-
-    #[test]
-    fn test_asset_dir_override_env_set_both_dat_files_exist() {
-        assert_eq!(asset_dir_override(true, true), None);
-    }
-
-    #[test]
-    fn test_asset_dir_override_env_set_dat_files_missing() {
-        assert_eq!(asset_dir_override(true, false), None);
     }
 
     // -- parse_xray_processes / managed_processes / orphans --

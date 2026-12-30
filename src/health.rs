@@ -4,7 +4,7 @@ use log::{debug, info};
 use rand::Rng;
 use std::collections::HashMap;
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ExitStatus, Stdio};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tempfile::NamedTempFile;
@@ -75,17 +75,48 @@ pub fn generate_temp_config(
     write_probe(&config)
 }
 
-/// The old daemon can still be serving traffic during the sweep. Give
-/// the probe its own local ports and log destinations.
+/// Probe the selected outbound even when a panel's domain rule would send
+/// the check directly. Keep the rest of the graph for chained dialers, DNS
+/// and other dependencies. Only this temporary document gets the override.
 pub fn generate_profile_probe(
     live: &serde_json::Value,
+    slot: usize,
     local_port: u16,
     diagnostics: bool,
 ) -> Result<NamedTempFile> {
+    let outbounds = live["outbounds"]
+        .as_array()
+        .context("missing profile outbounds")?;
+    anyhow::ensure!(
+        crate::jsonsubs::is_candidate(outbounds, slot),
+        "invalid probe candidate"
+    );
+    let selected = &outbounds[slot];
+    let outbound = selected["tag"]
+        .as_str()
+        .filter(|tag| !tag.trim().is_empty())
+        .context("missing selected proxy tag")?;
     let mut probe = live.clone();
-    *probe
-        .pointer_mut("/inbounds/0/port")
-        .context("missing local SOCKS port")? = local_port.into();
+    let socks = probe
+        .pointer_mut("/inbounds/0")
+        .context("missing local SOCKS inbound")?;
+    anyhow::ensure!(socks["protocol"] == "socks", "invalid local SOCKS inbound");
+    socks["port"] = local_port.into();
+    if socks.get("tag").is_none() || socks["tag"] == "" {
+        socks["tag"] = "corvex-probe".into();
+    }
+    let inbound = socks["tag"]
+        .as_str()
+        .filter(|tag| !tag.trim().is_empty())
+        .context("invalid local SOCKS tag")?;
+    let route = serde_json::json!({
+        "type":"field", "network":"tcp", "inboundTag":[inbound], "outboundTag":outbound
+    });
+    probe
+        .pointer_mut("/routing/rules")
+        .and_then(|v| v.as_array_mut())
+        .context("missing profile routing rules")?
+        .insert(0, route);
     for service in ["api", "metrics"] {
         if let Some(listen) = probe.pointer_mut(&format!("/{service}/listen")) {
             if listen.as_str().is_some_and(|value| !value.is_empty()) {
@@ -208,9 +239,7 @@ fn probe_tunnel(
     } else {
         Stdio::null
     };
-    let child = Command::new(xray_bin)
-        .args(["run", "-c"])
-        .arg(config_file.path())
+    let child = crate::xray::run_command(xray_bin, config_file.path())
         .stdout(output())
         .stderr(output())
         .spawn()
@@ -380,7 +409,7 @@ pub fn find_alive_profile(
             debug!(
                 "tunnel check: starting xray with subscription profile, SOCKS5=127.0.0.1:{port}"
             );
-            generate_profile_probe(&config, port, diagnostics)
+            generate_profile_probe(&config, entries[i].slot, port, diagnostics)
         })?;
         Ok((latency, config))
     })
@@ -545,7 +574,7 @@ mod tests {
             let file = NamedTempFile::new()?;
             let mut active = probes.lock().unwrap();
             anyhow::ensure!(!active.cancelled, "late registration");
-            let child = Command::new("/bin/sleep")
+            let child = std::process::Command::new("/bin/sleep")
                 .arg("10")
                 .stdin(Stdio::from(OwnedFd::from(peer)))
                 .spawn()?;
@@ -586,12 +615,14 @@ mod tests {
     fn profile_probe_does_not_rebind_live_control_ports() {
         use serde_json::{json, Value};
         let live = json!({
-            "inbounds":[{"port":12345}],
+            "inbounds":[{"protocol":"socks","port":12345}],
+            "outbounds":[{"tag":"proxy","protocol":"vless"}],
+            "routing":{"rules":[]},
             "log":{},
             "api":{"listen":"127.0.0.1:10011","tag":"api","services":["StatsService"]},
             "metrics":{"listen":"[::1]:10012","tag":"metrics","extra":true}
         });
-        let file = generate_profile_probe(&live, 32000, false).unwrap();
+        let file = generate_profile_probe(&live, 0, 32000, false).unwrap();
         let probe: Value = serde_json::from_slice(&fs::read(file.path()).unwrap()).unwrap();
         for service in ["api", "metrics"] {
             let mut expected = live[service].clone();

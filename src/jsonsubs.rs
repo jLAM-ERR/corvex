@@ -100,7 +100,7 @@ pub fn parse_json_subscription(
     Some(entries)
 }
 
-fn is_candidate(outbounds: &[Value], slot: usize) -> bool {
+pub(crate) fn is_candidate(outbounds: &[Value], slot: usize) -> bool {
     let Some(outbound) = outbounds.get(slot) else {
         return false;
     };
@@ -353,7 +353,8 @@ mod tests {
         let first = build(&entries[0]);
         assert_eq!(first.pointer(mask).unwrap(), "10-20");
         let updated = build(&entries[1]);
-        let temp = crate::health::generate_profile_probe(&updated, 12346, false).unwrap();
+        let temp =
+            crate::health::generate_profile_probe(&updated, entries[1].slot, 12346, false).unwrap();
         let probe: Value =
             serde_json::from_reader(std::fs::File::open(temp.path()).unwrap()).unwrap();
         for config in [updated, probe] {

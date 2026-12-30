@@ -295,7 +295,7 @@ mod tests {
     fn unknown_fields_and_graph_survive_both_probe_and_live_overlay() {
         let raw = sample();
         let live = overlay(&raw, &CorvexSettings::default()).unwrap();
-        let file = crate::health::generate_profile_probe(&live, 32000, false).unwrap();
+        let file = crate::health::generate_profile_probe(&live, 0, 32000, false).unwrap();
         let probe: Value = serde_json::from_slice(&std::fs::read(file.path()).unwrap()).unwrap();
         assert_eq!(live["inbounds"][0]["port"], 12345);
         assert_eq!(probe["inbounds"][0]["port"], 32000);
@@ -314,6 +314,13 @@ mod tests {
             assert!(socks["settings"].get("accounts").is_none());
         }
         let mut comparable = probe;
+        assert_eq!(
+            comparable["routing"]["rules"]
+                .as_array_mut()
+                .unwrap()
+                .remove(0),
+            json!({"type":"field","network":"tcp","inboundTag":["local"],"outboundTag":"edge"})
+        );
         comparable["inbounds"][0]["port"] = json!(12345);
         comparable["log"] = live["log"].clone();
         assert_eq!(live, comparable);
@@ -329,6 +336,76 @@ mod tests {
             corporate_dns: Some(BTreeMap::from([("corp.example".into(), "10.0.0.5".into())])),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn probe_precedes_subscription_bypass_and_targets_the_selected_fallback() {
+        let mut raw = sample();
+        raw["outbounds"][3] = json!({"tag":"spare","protocol":"future"});
+        raw["routing"]["balancers"][0] =
+            json!({"tag":"pool","selector":["edge"],"fallbackTag":"spare"});
+        raw["routing"]["rules"] = json!([
+            {"type":"field","domain":["full:www.gstatic.com"], "outboundTag":"alt"},
+            {"type":"field","network":"tcp,udp","balancerTag":"pool"}
+        ]);
+        let entries = parse_json_subscription(&raw.to_string(), |_| {}).unwrap();
+        assert_eq!(entries.len(), 2);
+        for (entry, tag) in entries.iter().zip(["edge", "spare"]) {
+            let live = create_profile(
+                entry,
+                &routes(true),
+                &Default::default(),
+                &Default::default(),
+                12345,
+            )
+            .unwrap();
+            let original = live.clone();
+            let file =
+                crate::health::generate_profile_probe(&live, entry.slot, 32000, false).unwrap();
+            let probe: Value =
+                serde_json::from_slice(&std::fs::read(file.path()).unwrap()).unwrap();
+            let rules = probe["routing"]["rules"].as_array().unwrap();
+            assert_eq!(
+                rules[0],
+                json!({"type":"field","network":"tcp","inboundTag":["local"],"outboundTag":tag})
+            );
+            assert_eq!(
+                rules[1..],
+                original["routing"]["rules"].as_array().unwrap()[..]
+            );
+            assert!(rules.iter().any(|r| r["outboundTag"] == "alt"));
+            assert_eq!(live, original);
+        }
+    }
+
+    #[test]
+    fn invalid_probe_tags_or_missing_rules_fail_closed() {
+        let mut live = overlay(&sample(), &Default::default()).unwrap();
+        let generate =
+            |value: &Value, slot| crate::health::generate_profile_probe(value, slot, 32000, false);
+        assert!(generate(&live, usize::MAX).is_err());
+        assert!(generate(&live, 1).is_err(), "freedom is not a proxy");
+        for path in [
+            "/inbounds/0/tag",
+            "/inbounds/0/protocol",
+            "/outbounds/0/tag",
+            "/routing/rules",
+        ] {
+            let mut bad = live.clone();
+            *bad.pointer_mut(path).unwrap() = json!(123);
+            assert!(generate(&bad, 0).is_err(), "{path}");
+        }
+        live["inbounds"][0].as_object_mut().unwrap().remove("tag");
+        let file = generate(&live, 0).unwrap();
+        let probe: Value = serde_json::from_slice(&std::fs::read(file.path()).unwrap()).unwrap();
+        assert_eq!(
+            probe["routing"]["rules"][0]["inboundTag"][0],
+            probe["inbounds"][0]["tag"]
+        );
+        assert!(probe["inbounds"][0]["tag"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()));
+        assert!(live["inbounds"][0].get("tag").is_none());
     }
 
     #[test]
@@ -430,6 +507,11 @@ mod tests {
         let selected = &live["outbounds"][0];
         let tag = selected["tag"].as_str().unwrap();
         assert!(!tag.is_empty() && tag != "proxy");
+        let probe_file = crate::health::generate_profile_probe(&live, 0, 32000, false).unwrap();
+        let probe: Value =
+            serde_json::from_slice(&std::fs::read(probe_file.path()).unwrap()).unwrap();
+        assert_eq!(probe["routing"]["rules"][0]["outboundTag"], tag);
+        assert_eq!(probe["outbounds"], live["outbounds"]);
         assert_eq!(
             selected["streamSettings"]["sockopt"]["dialerProxy"],
             "proxy"
