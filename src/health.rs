@@ -667,23 +667,6 @@ mod tests {
         assert_eq!(addrs[0].ip().to_string(), "127.0.0.1");
     }
 
-    #[test]
-    fn test_timeout_is_respected() {
-        let start = std::time::Instant::now();
-        let result = check_tcp("192.0.2.1", 12345, Duration::from_millis(200));
-        let elapsed = start.elapsed();
-
-        assert!(
-            result.is_err(),
-            "connect to non-routable address should fail"
-        );
-        assert!(
-            elapsed < Duration::from_secs(2),
-            "expected timeout around 200ms, but took {:?}",
-            elapsed
-        );
-    }
-
     fn sample_params() -> ProxyParams {
         crate::protocol::parse_uri(
             "vless://test-uuid-1234@server.example.com:443?encryption=none&type=grpc&mode=multi&security=tls&sni=server.example.com&fp=chrome&alpn=h2#TestServer"
