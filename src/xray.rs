@@ -6,11 +6,12 @@ use nix::sys::signal::{self, Signal};
 #[cfg(unix)]
 use nix::unistd::Pid;
 use std::fs;
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Child, Command, ExitStatus};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 #[derive(Error, Debug)]
@@ -740,12 +741,7 @@ fn write_pid_file(path: &Path, pid: i32) -> std::io::Result<()> {
     std::io::Write::write_all(&mut file, pid.to_string().as_bytes())
 }
 
-/// Error text for the post-spawn PID-file write. By this point xray is
-/// already running, so simply returning here - like the bug this preflight
-/// fixes - would leave it orphaned. Names the PID and the command that
-/// reclaims it. The preflight above shrinks this window a lot but cannot
-/// close it (a genuine TOCTOU), so the message has to stay honest about what
-/// already happened.
+/// Recovery advice when the post-spawn PID write and child cleanup both fail.
 fn pid_file_write_failed_message(pid: i32, path: &Path, err: &std::io::Error) -> String {
     format!(
         "xray (PID: {pid}) started, but its PID file {} could not be written ({err}), so corvex \
@@ -769,8 +765,86 @@ fn pid_out_of_range_message(native_pid: u32) -> String {
     )
 }
 
-/// Start the xray process.
-pub fn start(config: &Config) -> Result<i32> {
+const START_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Poll cheaply while Xray loads its assets. Only the durable daemon needs
+/// PID-file validation; the probe owns just the temporary child handle.
+pub(crate) fn wait_for_listener(
+    port: u16,
+    mut try_wait: impl FnMut() -> std::io::Result<Option<ExitStatus>>,
+) -> Result<()> {
+    let deadline = Instant::now() + START_TIMEOUT;
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut pause = Duration::from_millis(5);
+    loop {
+        if let Some(status) = try_wait()? {
+            anyhow::bail!("xray exited during startup with {status}");
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            anyhow::bail!("xray did not listen on {addr} within 1s");
+        }
+        if TcpStream::connect_timeout(&addr, remaining.min(Duration::from_millis(25))).is_ok() {
+            // A successful connection alone is not evidence the child survived.
+            if let Some(status) = try_wait()? {
+                anyhow::bail!("xray exited during startup with {status}");
+            }
+            return Ok(());
+        }
+        thread::sleep(pause.min(deadline.saturating_duration_since(Instant::now())));
+        pause = (pause * 2).min(Duration::from_millis(25));
+    }
+}
+
+/// A racing listener can take the port after the preflight bind is released.
+/// On macOS, require the spawned child itself to own the listening socket.
+/// `-a` intersects the PID, TCP endpoint and LISTEN filters.
+#[cfg(target_os = "macos")]
+fn verify_listener_owner(pid: u32, port: u16) -> Result<()> {
+    let output = Command::new("/usr/sbin/lsof")
+        .args([
+            "-nP",
+            "-a",
+            "-p",
+            &pid.to_string(),
+            &format!("-iTCP@127.0.0.1:{port}"),
+            "-sTCP:LISTEN",
+            "-Fp",
+        ])
+        .output()
+        .context("failed to check xray listener ownership with lsof")?;
+    let expected = format!("p{pid}");
+    anyhow::ensure!(
+        output.status.success()
+            && output
+                .stdout
+                .split(|byte| *byte == b'\n')
+                .any(|line| line == expected.as_bytes()),
+        "cannot confirm that xray PID {pid} owns the listener on 127.0.0.1:{port}"
+    );
+    Ok(())
+}
+
+// Unlike is_running(), do not remove another concurrent start's PID file.
+fn pid_matches(path: &Path, pid: i32) -> bool {
+    unsupported_pid_file_shape(path).is_none()
+        && fs::read_to_string(path).is_ok_and(|s| s.trim().parse::<i32>() == Ok(pid))
+}
+
+/// A short-lived child can exit between the readiness probe and kill().
+/// Always reap it, without ever signalling a process taken from the PID file.
+fn abort_start(child: &mut Child) -> std::io::Result<()> {
+    if let Err(error) = child.kill() {
+        if child.try_wait()?.is_none() {
+            return Err(error);
+        }
+    }
+    child.wait().map(|_| ())
+}
+
+/// Start xray. Windows reload has no configured port, so it retains the
+/// original liveness-only stabilization interval.
+pub fn start(config: &Config, port: Option<u16>) -> Result<i32> {
     if !config.xray_config.exists() {
         return Err(XrayError::ConfigNotFound(config.xray_config.display().to_string()).into());
     }
@@ -827,39 +901,74 @@ pub fn start(config: &Config) -> Result<i32> {
         cmd.env("XRAY_LOCATION_ASSET", dir);
     }
 
-    let child = cmd
+    if let Some(port) = port {
+        // A pre-existing listener would satisfy the readiness probe even if
+        // the new Xray is about to fail to bind. Release before spawning.
+        drop(
+            TcpListener::bind(("127.0.0.1", port))
+                .with_context(|| format!("cannot bind 127.0.0.1:{port} before starting xray"))?,
+        );
+    }
+
+    let mut child = cmd
         .spawn()
         .with_context(|| format!("Failed to spawn xray process via {}", xray_bin.display()))?;
 
     let native_pid = child.id();
-    let pid: i32 = native_pid
-        .try_into()
-        .map_err(|_| anyhow::anyhow!(pid_out_of_range_message(native_pid)))?;
+    let pid = match i32::try_from(native_pid) {
+        Ok(pid) => pid,
+        Err(_) => {
+            abort_start(&mut child).with_context(|| pid_out_of_range_message(native_pid))?;
+            anyhow::bail!("xray PID {native_pid} is out of range; stopped child");
+        }
+    };
     debug!("xray spawned with PID {}", pid);
 
-    // The same vetted open as the preflight rather than `fs::write`, which
-    // follows a symlink at the path and truncates whatever it points at. The
-    // window between the two opens is the TOCTOU this write's error message
-    // has always been honest about; what changes is that losing that race no
-    // longer hands an attacker a write to a file of their choosing.
-    write_pid_file(&config.xray_pid_file, pid).map_err(|e| {
-        anyhow::anyhow!(pid_file_write_failed_message(
-            pid,
-            &config.xray_pid_file,
-            &e
-        ))
-    })?;
-
-    debug!("waiting 1s for xray to stabilize");
-    thread::sleep(Duration::from_secs(1));
-
-    if is_running(config).is_some() {
-        info!("xray still up 1s after spawn (PID {pid})");
-        Ok(pid)
-    } else {
-        let _ = fs::remove_file(&config.xray_pid_file);
-        Err(XrayError::StartFailed.into())
+    // The preflight does not close the race between the two vetted opens.
+    // If writing fails, retain the manual recovery advice only if the
+    // untracked child really is still running.
+    if let Err(error) = write_pid_file(&config.xray_pid_file, pid) {
+        abort_start(&mut child)
+            .with_context(|| pid_file_write_failed_message(pid, &config.xray_pid_file, &error))?;
+        return Err(error).with_context(|| {
+            format!(
+                "failed to write PID file {}; stopped xray child {pid}",
+                config.xray_pid_file.display()
+            )
+        });
     }
+
+    let ready = (|| -> Result<()> {
+        if let Some(port) = port {
+            wait_for_listener(port, || child.try_wait())?;
+            #[cfg(target_os = "macos")]
+            verify_listener_owner(child.id(), port)?;
+        } else {
+            thread::sleep(START_TIMEOUT);
+        }
+        anyhow::ensure!(
+            is_process_alive(pid)
+                && process_is_xray(pid, &config.xray_bin)
+                && pid_matches(&config.xray_pid_file, pid)
+                && child.try_wait()?.is_none(),
+            "xray child or its tracked PID changed during startup"
+        );
+        Ok(())
+    })();
+    if let Err(error) = ready {
+        debug!("xray startup failed: {error}");
+        // Never stop by PID-file lookup here: a concurrent start may have
+        // replaced it. Only reap the exact child spawned by this invocation.
+        abort_start(&mut child).with_context(|| {
+            format!("failed to clean up xray {pid} after startup failed: {error}")
+        })?;
+        if pid_matches(&config.xray_pid_file, pid) {
+            let _ = fs::remove_file(&config.xray_pid_file);
+        }
+        return Err(error.context(XrayError::StartFailed));
+    }
+    info!("xray ready (PID {pid})");
+    Ok(pid)
 }
 
 /// Stop the xray process.
@@ -953,7 +1062,7 @@ pub fn reload(config: &Config) -> Result<()> {
     {
         debug!("restarting xray for reload (PID {})", pid);
         stop(config)?;
-        start(config)?;
+        start(config, None)?;
     }
 
     Ok(())
@@ -1784,12 +1893,16 @@ mod tests {
     /// so it is always available wherever these tests run.
     #[cfg(unix)]
     fn build_sleeping_fake_xray(path: &Path) {
-        let src = path.with_extension("rs");
-        fs::write(
-            &src,
+        build_fake_xray(
+            path,
             "fn main() { std::thread::sleep(std::time::Duration::from_secs(5)); }",
-        )
-        .unwrap();
+        );
+    }
+
+    #[cfg(unix)]
+    fn build_fake_xray(path: &Path, program: &str) {
+        let src = path.with_extension("rs");
+        fs::write(&src, program).unwrap();
         let status = Command::new("rustc")
             .args(["-O", "-o"])
             .arg(path)
@@ -1800,6 +1913,179 @@ mod tests {
             status.success(),
             "rustc failed to build the fake xray test binary"
         );
+    }
+
+    #[cfg(unix)]
+    fn startup_config(base: &Path) -> Config {
+        let binary = base.join("fake_xray_init");
+        // Use the fake's -c argument as a tiny control file. Record the PID
+        // independently so tests can check reaping after xray.pid is gone.
+        build_fake_xray(
+            &binary,
+            r#"
+            fn main() {
+                let path = std::path::PathBuf::from(std::env::args_os().nth(3).unwrap());
+                let pid = std::process::id().to_string();
+                std::fs::write(path.with_extension("spawned"), &pid).unwrap();
+                let mode = std::fs::read_to_string(&path).unwrap();
+                if mode == "exit" { std::process::exit(1); }
+                if mode == "replace" {
+                    let tracked = path.with_file_name("xray.pid");
+                    for _ in 0..100 {
+                        if std::fs::read_to_string(&tracked).ok() == Some(pid.clone()) {
+                            std::fs::write(tracked, "123456789").unwrap();
+                            return;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                }
+                let _listener = mode.parse::<u16>().ok().map(|port| {
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    std::net::TcpListener::bind(("127.0.0.1", port)).unwrap()
+                });
+                std::thread::sleep(std::time::Duration::from_secs(5));
+            }
+        "#,
+        );
+        Config {
+            xray_bin: binary.display().to_string(),
+            xray_config: base.join("config.json"),
+            xray_log: base.join("xray.log"),
+            xray_pid_file: base.join("xray.pid"),
+            corvex_settings: base.join("corvex.json"),
+            corvex_log: base.join("corvex.log"),
+        }
+    }
+
+    #[cfg(unix)]
+    fn free_port() -> u16 {
+        TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn listener_alone_is_not_ready_if_child_exits_during_connect() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut polls = 0;
+        let error = wait_for_listener(listener.local_addr().unwrap().port(), || {
+            polls += 1;
+            Ok((polls > 1).then(|| ExitStatus::from_raw(1 << 8)))
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("exited during startup"));
+        assert_eq!(polls, 2);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn start_waits_for_the_local_listener_and_returns_before_the_timeout() {
+        let dir = crate::config::test_tempdir();
+        let config = startup_config(dir.path());
+        let port = free_port();
+        fs::write(&config.xray_config, port.to_string()).unwrap();
+        let started = Instant::now();
+        let pid = start(&config, Some(port)).unwrap();
+        let elapsed = started.elapsed();
+        let listening = TcpStream::connect(("127.0.0.1", port)).is_ok();
+        let tracked = is_running(&config);
+        reap_if_spawned(Some(pid));
+        assert!(listening);
+        assert_eq!(tracked, Some(pid));
+        assert!(elapsed < START_TIMEOUT, "startup took {elapsed:?}");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn macos_rejects_another_process_listener_while_child_is_still_alive() {
+        let mut child = Command::new("/bin/sleep").arg("5").spawn().unwrap();
+        // This listener belongs to the test process and becomes reachable
+        // after child creation, mimicking a race after the port preflight.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ready = wait_for_listener(port, || child.try_wait());
+        let ownership = verify_listener_owner(child.id(), port);
+        let alive = child.try_wait().unwrap().is_none();
+        abort_start(&mut child).unwrap();
+        ready.unwrap();
+        assert!(alive);
+        assert!(ownership.is_err());
+        verify_listener_owner(std::process::id(), port).unwrap();
+        assert!(verify_listener_owner(std::process::id(), free_port()).is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn start_rejects_an_occupied_port_before_spawn() {
+        let dir = crate::config::test_tempdir();
+        let config = startup_config(dir.path());
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        fs::write(&config.xray_config, port.to_string()).unwrap();
+        let err = start(&config, Some(port)).unwrap_err();
+        assert!(err.to_string().contains(&format!("127.0.0.1:{port}")));
+        assert!(!config.xray_config.with_extension("spawned").exists());
+        assert!(!config.xray_pid_file.exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn startup_reaps_exited_and_unready_children_and_clears_their_pids() {
+        let dir = crate::config::test_tempdir();
+        let config = startup_config(dir.path());
+        for mode in ["exit", "no-listener", "replace"] {
+            fs::write(&config.xray_config, mode).unwrap();
+            let start_time = Instant::now();
+            let error = start(&config, Some(free_port())).unwrap_err();
+            let elapsed = start_time.elapsed();
+            let spawned = fs::read_to_string(config.xray_config.with_extension("spawned"))
+                .unwrap()
+                .parse::<i32>()
+                .unwrap();
+            assert!(matches!(
+                error.downcast_ref::<XrayError>(),
+                Some(XrayError::StartFailed)
+            ));
+            assert_eq!(
+                nix::sys::wait::waitpid(
+                    Pid::from_raw(spawned),
+                    Some(nix::sys::wait::WaitPidFlag::WNOHANG)
+                ),
+                Err(nix::errno::Errno::ECHILD)
+            );
+            if mode == "replace" {
+                assert_eq!(
+                    fs::read_to_string(&config.xray_pid_file).unwrap(),
+                    "123456789"
+                );
+                continue;
+            }
+            assert!(!config.xray_pid_file.exists());
+            if mode == "exit" {
+                assert!(elapsed < START_TIMEOUT, "early exit took {elapsed:?}");
+            } else {
+                assert!(
+                    elapsed >= START_TIMEOUT && elapsed < Duration::from_secs(2),
+                    "startup timeout took {elapsed:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn startup_pid_match_rejects_foreign_and_unreadable_entries() {
+        let dir = crate::config::test_tempdir();
+        let path = dir.path().join("xray.pid");
+        fs::write(&path, "8123").unwrap();
+        assert!(pid_matches(&path, 8123));
+        assert!(!pid_matches(&path, 812));
+        assert!(!pid_matches(dir.path(), 8123));
+        assert_eq!(fs::read_to_string(path).unwrap(), "8123");
     }
 
     /// Poll briefly for a process matching `xray_bin` via the same
@@ -1880,7 +2166,7 @@ mod tests {
             corvex_log: base.join("state/corvex/corvex.log"),
         };
 
-        let result = start(&config);
+        let result = start(&config, None);
 
         // If the ordering regression this test guards against were present,
         // `cmd.spawn()` would already have run: detect that via `ps` instead
@@ -1934,7 +2220,7 @@ mod tests {
             corvex_log: base.join("state/corvex/corvex.log"),
         };
 
-        let result = start(&config);
+        let result = start(&config, None);
 
         let pid =
             result.expect("start must succeed even when the PID directory does not exist yet");

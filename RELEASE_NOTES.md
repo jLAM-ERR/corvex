@@ -1,16 +1,20 @@
-# Corvex v0.7.1 Release Notes
+# Corvex v0.8.0 Release Notes
 
-## macOS builds
+## Faster startup
 
-Starting with v0.7.1, the macOS download is `corvex-0.7.1-darwin-arm64.tar.gz` for Apple Silicon. Intel Mac users can use the universal binary from v0.7.0.
+- Corvex now waits for Xray to listen on the local proxy port instead of pausing for a full second. On macOS, it checks that the new Xray process owns the listener before enabling the system proxy.
+- JSON subscription checks start in panel order, 150 milliseconds apart, with up to three running at once. The first healthy response within the latency threshold wins. Corvex stops the other temporary processes and removes their configuration files.
+- On macOS, Corvex enables SOCKS, HTTP and HTTPS with three system commands instead of six. When all three already match the local address and port without authentication, Corvex skips the writes and the authorization prompt.
 
-## Subscription fixes
+## Complete Xray subscription profiles
 
-- Corvex now reads VLESS profiles that put the server address, port and user ID directly in `settings`. The nested `vnext` format remains supported.
-- Parser warnings in `corvex.log` identify the line and column of malformed JSON or the profile and outbound that failed. Subscription tokens and proxy credentials stay out of these messages.
+- Corvex accepts a single JSON profile or an array of profiles. It preserves outbound dependencies, transport settings, DNS, balancers, observatory and fields introduced by newer Xray versions. The installed Xray must support the supplied options.
+- Corvex applies local proxy, logging, DNS and routing settings to the downloaded profile. The tunnel check uses the resulting configuration with temporary ports and logging. On startup, the selected profile replaces the previous one.
+- Corvex also checks an explicit fallback when a catch-all TCP rule uses a single balancer selecting the primary outbound. The HTTP probe passes the destination hostname through SOCKS5h.
 
-## Offline stop on macOS
+Use a trusted subscription provider. Profiles can control Xray routing and reference local resources. Corvex keeps the SOCKS listener on loopback and filters subscription rules that send traffic directly by default. Enable `routes.merge-subs` only if you trust those rules.
 
-- Run `corvex stop` to clear matching system proxies even if Xray has already exited or its PID file is gone. If you started with `--settings`, use the same file for cleanup.
-- With a valid `proxy.port`, Corvex checks all local network services without looking up the default route. It disables only enabled SOCKS, HTTP and HTTPS proxies pointing to `127.0.0.1` on that port.
-- The log shows timing for each stop phase. If macOS denies permission, you can retry the same command after Xray has exited.
+## Diagnostics
+
+- Corvex timestamps now use the computer's local time zone, with milliseconds and a numeric UTC offset.
+- Tunnel failures include the HTTP client's error category. In debug mode, temporary Xray processes write raw output directly to the terminal. This output may contain private subscription data. Review it before sharing.

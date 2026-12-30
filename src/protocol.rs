@@ -457,6 +457,7 @@ pub fn build_outbound_settings(params: &ProxyParams) -> serde_json::Value {
 }
 
 /// Extract a u16 port from a JSON value that may be a number or a numeric string.
+#[cfg(test)]
 fn extract_port(v: &serde_json::Value) -> Result<u16> {
     match v {
         serde_json::Value::Number(n) => {
@@ -468,11 +469,12 @@ fn extract_port(v: &serde_json::Value) -> Result<u16> {
     }
 }
 
-/// Extract ProxyParams from an xray outbound JSON object (as found in
-/// JSON-array subscription entries). The read-side inverse of `build_outbound_settings` +
+/// Round-trip checks for the URI writer only. Never project a JSON profile
+/// through this lossy representation. The read-side inverse of `build_outbound_settings` +
 /// `build_stream_settings`; some writer output is lossy and cannot be recovered
 /// exactly (see the grpc `multiMode` and tcp `header.type == "http"` handling below).
-pub fn params_from_outbound(outbound: &serde_json::Value, name: &str) -> Result<ProxyParams> {
+#[cfg(test)]
+fn params_from_outbound(outbound: &serde_json::Value, name: &str) -> Result<ProxyParams> {
     let protocol = outbound
         .get("protocol")
         .and_then(|p| p.as_str())
@@ -771,6 +773,20 @@ impl Default for XrayLogConfig {
     }
 }
 
+pub fn is_plain_freedom(target: &serde_json::Value) -> bool {
+    target["protocol"] == "freedom"
+        && target.as_object().is_some_and(|fields| {
+            fields
+                .keys()
+                .all(|k| matches!(k.as_str(), "protocol" | "settings" | "tag"))
+        })
+        && (target["settings"].is_null() || target["settings"] == serde_json::json!({}))
+}
+
+pub fn direct_outbound() -> serde_json::Value {
+    serde_json::json!({"protocol": "freedom", "tag": "direct"})
+}
+
 /// Create a complete xray config from proxy parameters.
 pub fn create_config(
     params: &ProxyParams,
@@ -821,10 +837,7 @@ pub fn create_config(
                 "settings": outbound_settings,
                 "streamSettings": stream_settings,
             },
-            {
-                "protocol": "freedom",
-                "tag": "direct",
-            },
+            direct_outbound(),
             {
                 "protocol": "blackhole",
                 "tag": "block",
@@ -906,6 +919,14 @@ pub fn apply_to_config(
         std::fs::read_to_string(config_path).context("failed to read xray config file")?;
     let mut config: serde_json::Value =
         serde_json::from_str(&content).context("failed to parse xray config JSON")?;
+
+    if config
+        .pointer("/routing/rules/0/ruleTag")
+        .and_then(|v| v.as_str())
+        == Some(crate::profile::PROFILE_RULE)
+    {
+        bail!("switching from a subscription profile to a URI");
+    }
 
     let outbounds = config
         .get_mut("outbounds")

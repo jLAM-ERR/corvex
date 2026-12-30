@@ -229,17 +229,38 @@ fn run_networksetup_elevated(commands: &[Vec<&str>], already_applied: bool) -> R
     }
 }
 
-/// Ordered `networksetup` setters that enable socks, web, and secure web
-/// proxies for a service. Each host/port setter must precede its matching
-/// state-on command, or the proxy would flip on pointing at a stale address.
+/// Skip writes only for an unambiguous match on this service. Unlike
+/// proxy_status, never elevate a read or ignore proxy authentication.
+/// Missing, duplicated or unfamiliar fields all fall back to the setters.
+fn proxies_already_enabled(
+    service: &str,
+    host: &str,
+    port: u16,
+    mut read: impl FnMut(&[&str]) -> Result<NsOutcome>,
+) -> bool {
+    let expected =
+        format!("Enabled: Yes\nServer: {host}\nPort: {port}\nAuthenticated Proxy Enabled: 0");
+    [
+        "-getsocksfirewallproxy",
+        "-getwebproxy",
+        "-getsecurewebproxy",
+    ]
+    .into_iter()
+    .all(|getter| {
+        matches!(
+            read(&[getter, service]),
+            Ok(NsOutcome::Ok(output)) if output.lines().eq(expected.lines())
+        )
+    })
+}
+
+/// Each host/port setter also enables its proxy (see `networksetup -help`).
+/// Keep the writes sequential and avoid a second state change per proxy.
 fn enable_proxy_commands<'a>(service: &'a str, host: &'a str, port: &'a str) -> Vec<Vec<&'a str>> {
     vec![
         vec!["-setsocksfirewallproxy", service, host, port],
-        vec!["-setsocksfirewallproxystate", service, "on"],
         vec!["-setwebproxy", service, host, port],
-        vec!["-setwebproxystate", service, "on"],
         vec!["-setsecurewebproxy", service, host, port],
-        vec!["-setsecurewebproxystate", service, "on"],
     ]
 }
 
@@ -310,6 +331,10 @@ impl Platform for MacOsPlatform {
     }
 
     fn enable_proxy(&self, service: &str, host: &str, port: u16) -> Result<()> {
+        if proxies_already_enabled(service, host, port, try_networksetup) {
+            debug!("all three proxies are already enabled on '{service}' at {host}:{port}");
+            return Ok(());
+        }
         debug!("enabling proxies on '{}' -> {}:{}", service, host, port);
         let port_str = port.to_string();
         let commands = enable_proxy_commands(service, host, &port_str);
@@ -563,6 +588,64 @@ mod tests {
         );
     }
 
+    const MATCHING_ENDPOINT: &str =
+        "Enabled: Yes\nServer: 127.0.0.1\nPort: 21080\nAuthenticated Proxy Enabled: 0\n";
+
+    #[test]
+    fn enable_checks_all_three_proxies_on_the_selected_service_each_time() {
+        let mut reads = [
+            ("-getsocksfirewallproxy", "Wi-Fi"),
+            ("-getwebproxy", "Wi-Fi"),
+            ("-getsecurewebproxy", "Wi-Fi"),
+            ("-getsocksfirewallproxy", "USB Ethernet"),
+        ]
+        .into_iter();
+        for service in ["Wi-Fi", "USB Ethernet"] {
+            let matched = proxies_already_enabled(service, "127.0.0.1", 21080, |args| {
+                assert_eq!(reads.next(), Some((args[0], args[1])));
+                let reply = if args[1] == "Wi-Fi" {
+                    MATCHING_ENDPOINT.to_owned()
+                } else {
+                    MATCHING_ENDPOINT.replace("Enabled: Yes", "Enabled: No")
+                };
+                Ok(NsOutcome::Ok(reply))
+            });
+            assert_eq!(matched, service == "Wi-Fi");
+        }
+        assert!(reads.next().is_none());
+    }
+
+    #[test]
+    fn enable_stops_at_first_disabled_different_authenticated_or_uncertain_proxy() {
+        let ok = |output| Ok(NsOutcome::Ok(output));
+        let reply = MATCHING_ENDPOINT;
+        for (index, response) in [
+            (0, ok(reply.replace("Enabled: Yes", "Enabled: No"))),
+            (1, ok(reply.replace("21080", "21081"))),
+            (2, ok(reply.replace("127.0.0.1", "other.example"))),
+            (1, ok(reply.replace("Enabled: 0", "Enabled: 1"))),
+            (0, ok(reply.replace("Enabled: 0", "Enabled: No"))),
+            (1, ok(reply.lines().take(3).collect::<Vec<_>>().join("\n"))),
+            (0, ok(format!("Enabled: No\n{reply}"))),
+            (0, Ok(NsOutcome::NeedsAdmin)),
+            (1, Ok(NsOutcome::Failed("unsupported".into()))),
+            (2, Err(anyhow::anyhow!("could not spawn networksetup"))),
+        ] {
+            let mut calls = 0;
+            let mut mismatch = Some(response);
+            let matched = proxies_already_enabled("Wi-Fi", "127.0.0.1", 21080, |_| {
+                calls += 1;
+                if calls == index + 1 {
+                    mismatch.take().unwrap()
+                } else {
+                    ok(reply.to_owned())
+                }
+            });
+            assert!(!matched);
+            assert_eq!(calls, index + 1);
+        }
+    }
+
     #[test]
     fn parse_proxy_info_enabled() {
         let output =
@@ -749,25 +832,15 @@ mod tests {
     }
 
     #[test]
-    fn osascript_batch_of_six_joined_with_and() {
-        let commands: Vec<Vec<&str>> = vec![
-            vec!["-setsocksfirewallproxy", "Wi-Fi", "127.0.0.1", "21080"],
-            vec!["-setsocksfirewallproxystate", "Wi-Fi", "on"],
-            vec!["-setwebproxy", "Wi-Fi", "127.0.0.1", "21080"],
-            vec!["-setwebproxystate", "Wi-Fi", "on"],
-            vec!["-setsecurewebproxy", "Wi-Fi", "127.0.0.1", "21080"],
-            vec!["-setsecurewebproxystate", "Wi-Fi", "on"],
-        ];
+    fn osascript_enable_batch_joins_three_setters_with_and() {
+        let commands = enable_proxy_commands("Wi-Fi", "127.0.0.1", "21080");
         let cmd = build_osascript_command(&commands);
         assert_eq!(
             cmd,
             "do shell script \"c() { o=$(\\\"$@\\\" 2>&1); s=$?; printf %s \\\"$o\\\"; case $o in *'** Error'*) return 1;; esac; return $s; }; \
 c /usr/sbin/networksetup '-setsocksfirewallproxy' 'Wi-Fi' '127.0.0.1' '21080' && \
-c /usr/sbin/networksetup '-setsocksfirewallproxystate' 'Wi-Fi' 'on' && \
 c /usr/sbin/networksetup '-setwebproxy' 'Wi-Fi' '127.0.0.1' '21080' && \
-c /usr/sbin/networksetup '-setwebproxystate' 'Wi-Fi' 'on' && \
-c /usr/sbin/networksetup '-setsecurewebproxy' 'Wi-Fi' '127.0.0.1' '21080' && \
-c /usr/sbin/networksetup '-setsecurewebproxystate' 'Wi-Fi' 'on'\" with administrator privileges"
+c /usr/sbin/networksetup '-setsecurewebproxy' 'Wi-Fi' '127.0.0.1' '21080'\" with administrator privileges"
         );
     }
 
@@ -776,14 +849,12 @@ c /usr/sbin/networksetup '-setsecurewebproxystate' 'Wi-Fi' 'on'\" with administr
     // into a nonzero status and the `&&` chain stops there.
     #[test]
     fn osascript_batch_each_command_is_guarded_by_c() {
-        let commands: Vec<Vec<&str>> = vec![
-            vec!["-setsocksfirewallproxy", "Wi-Fi", "127.0.0.1", "21080"],
-            vec!["-setsocksfirewallproxystate", "Wi-Fi", "on"],
-        ];
+        let commands = enable_proxy_commands("Wi-Fi", "127.0.0.1", "21080");
         let cmd = build_osascript_command(&commands);
         assert!(cmd.contains("c() { o=$(\\\"$@\\\" 2>&1); s=$?; printf %s \\\"$o\\\"; case $o in *'** Error'*) return 1;; esac; return $s; }"));
         assert!(cmd.contains("c /usr/sbin/networksetup '-setsocksfirewallproxy'"));
-        assert!(cmd.contains("c /usr/sbin/networksetup '-setsocksfirewallproxystate'"));
+        assert!(cmd.contains("c /usr/sbin/networksetup '-setwebproxy'"));
+        assert!(cmd.contains("c /usr/sbin/networksetup '-setsecurewebproxy'"));
     }
 
     // This only checks the generated script text has one elevation phrase.
@@ -1144,23 +1215,20 @@ esac\n",
             commands,
             vec![
                 vec!["-setsocksfirewallproxy", "Wi-Fi", "127.0.0.1", "21080"],
-                vec!["-setsocksfirewallproxystate", "Wi-Fi", "on"],
                 vec!["-setwebproxy", "Wi-Fi", "127.0.0.1", "21080"],
-                vec!["-setwebproxystate", "Wi-Fi", "on"],
                 vec!["-setsecurewebproxy", "Wi-Fi", "127.0.0.1", "21080"],
-                vec!["-setsecurewebproxystate", "Wi-Fi", "on"],
             ]
         );
     }
 
     #[test]
-    fn enable_proxy_commands_sets_host_before_state() {
-        let commands = enable_proxy_commands("Wi-Fi", "127.0.0.1", "21080");
-        let index_of = |setter: &str| commands.iter().position(|c| c[0] == setter).unwrap();
-
-        assert!(index_of("-setsocksfirewallproxy") < index_of("-setsocksfirewallproxystate"));
-        assert!(index_of("-setwebproxy") < index_of("-setwebproxystate"));
-        assert!(index_of("-setsecurewebproxy") < index_of("-setsecurewebproxystate"));
+    fn enable_proxy_commands_set_each_endpoint_without_redundant_state_writes() {
+        let commands = enable_proxy_commands("USB Ethernet", "localhost", "31415");
+        assert_eq!(commands.len(), 3);
+        for command in commands {
+            assert!(!command[0].ends_with("proxystate"));
+            assert_eq!(command[1..], ["USB Ethernet", "localhost", "31415"]);
+        }
     }
 
     #[test]

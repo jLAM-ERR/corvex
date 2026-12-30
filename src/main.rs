@@ -5,6 +5,7 @@ mod health;
 mod jsonsubs;
 mod netdiag;
 mod platform;
+mod profile;
 mod protocol;
 mod settings;
 mod subscription;
@@ -172,13 +173,18 @@ fn default_level(debug: bool) -> &'static str {
     }
 }
 
+// Use the same local clock as Xray while retaining an explicit UTC offset.
+fn log_timestamp(time: &jiff::Zoned) -> impl std::fmt::Display {
+    time.strftime("%Y-%m-%dT%H:%M:%S%.3f%:z")
+}
+
 /// Assemble the logger. Split from `init_logger` so tests can `build()` a
 /// logger over a temporary file instead of installing a global one.
 fn logger_builder(env: env_logger::Env<'_>, file: Option<std::fs::File>) -> env_logger::Builder {
     let mut builder = env_logger::Builder::from_env(env);
     builder
         .format(|buf, record| {
-            let ts = buf.timestamp_seconds();
+            let ts = log_timestamp(&jiff::Zoned::now());
             writeln!(buf, "{} [{}] {}", ts, record.level(), record.args())
         })
         // Set explicitly, so `RUST_LOG_STYLE=always` cannot write ESC bytes
@@ -237,6 +243,7 @@ fn run() -> anyhow::Result<()> {
     // `corvex.log` — whose parent it creates itself, so a fresh install still
     // gets a log file. Settings-dependent directories stay in `cmd_start`.
     init_logger(&config.corvex_log, debug_requested(&config.corvex_settings));
+    debug!("DEBUG enabled, corvex log: {}", config.corvex_log.display());
     debug!("xray config: {}", config.xray_config.display());
     debug!("settings: {}", config.corvex_settings.display());
 
@@ -311,11 +318,10 @@ fn choose_source(has_json_subs: bool, has_xray_uris: bool, has_vpn_uris: bool) -
 /// dispatched to Xray or AWG by scheme) or a JSON subscription entry (always Xray).
 enum StartSource {
     Uri(String),
-    Entry(Box<jsonsubs::ServerEntry>),
+    Entry(serde_json::Value),
 }
 
-/// Routing/log settings shared by both the direct-URI/subs-URI path and the
-/// JSON subscription path.
+/// Local routing and log settings for URI and AWG configurations.
 struct RoutingContext<'a> {
     corporate_traffic: &'a [String],
     proxy_traffic: &'a [String],
@@ -343,30 +349,14 @@ fn resolve_uri_flow(
     }
 }
 
-/// Security-critical gate: a JSON subscription entry's direct-rule
-/// domains/ips only widen DIRECT routing when the user opted in via
-/// `routes.merge-subs`. Returns empty slices otherwise, regardless of what
-/// the entry carries.
-fn subs_direct_slices(merge_subs: bool, entry: &jsonsubs::ServerEntry) -> (&[String], &[String]) {
-    if merge_subs {
-        (&entry.direct_domains, &entry.direct_ips)
-    } else {
-        (&[], &[])
-    }
-}
-
-/// Build routing rules, write/update xray config.json, sync corporate DNS, then
-/// start xray and enable the system proxy. Shared tail for both the
-/// direct-URI/subs-URI path and the JSON subscription path — the only
-/// difference between callers is `params` and `subs_direct` (JSON
-/// subscription direct-rule merge, gated by `routes.merge-subs`).
+/// URI configurations use the legacy proxy builder. Full profiles already
+/// contain local routing and DNS when the health check selects them.
 fn start_xray_engine(
     config: &Config,
     plat: &impl Platform,
     params: &protocol::ProxyParams,
     static_port: u16,
     routing: &RoutingContext,
-    subs_direct: (&[String], &[String]),
     corporate_dns: std::collections::BTreeMap<String, String>,
 ) -> anyhow::Result<()> {
     debug!("starting xray engine");
@@ -375,13 +365,12 @@ fn start_xray_engine(
     } else {
         &params.name
     };
-    let (subs_direct_domains, subs_direct_ips) = subs_direct;
     let rules = traffic::build_routing_rules(
         routing.corporate_traffic,
         routing.proxy_traffic,
         proxy_tag,
-        subs_direct_domains,
-        subs_direct_ips,
+        &[],
+        &[],
     );
     debug!("built {} routing rules", rules.len());
 
@@ -522,7 +511,7 @@ fn cmd_start(config: &Config, plat: &impl Platform) -> anyhow::Result<()> {
     xray::ensure_installed(&config.xray_bin)?;
 
     // 3. Resolve start source: direct URI, or from subscriptions (base64 URIs
-    // or JSON-array subscription entries — those are preferred when present)
+    // or complete Xray profiles — those are preferred when present)
     let source = if let Some(ref uri) = s.uri {
         debug!("start flow: using URI from corvex.json");
         StartSource::Uri(uri.clone())
@@ -619,10 +608,17 @@ fn cmd_start(config: &Config, plat: &impl Platform) -> anyhow::Result<()> {
                 anyhow::bail!("no supported proxy servers found in subscriptions")
             }
             SourceDecision::JsonSubs => {
-                let candidate_params: Vec<protocol::ProxyParams> =
-                    json_entries.iter().map(|e| e.params.clone()).collect();
-                match health::find_alive_params(&candidate_params, &config.xray_bin) {
-                    Ok(idx) => StartSource::Entry(Box::new(json_entries.swap_remove(idx))),
+                let mut mappings = s.corporate_dns.clone().unwrap_or_default();
+                if let Ok(discovered) = plat.discover_corporate_dns() {
+                    for (domain, ns) in discovered {
+                        mappings.entry(domain).or_insert(ns);
+                    }
+                }
+                match health::find_alive_profile(&json_entries, &config.xray_bin, |entry| {
+                    debug!("JSON profile: selected outbounds[{}]", entry.slot);
+                    profile::create_profile(entry, &s, &log_config, &mappings, static_port)
+                }) {
+                    Ok(profile) => StartSource::Entry(profile),
                     Err(e) if !xray_uris.is_empty() || !vpn_uris.is_empty() => {
                         debug!(
                             "no reachable JSON subscription servers, falling back to URI flow: {e}"
@@ -660,7 +656,6 @@ fn cmd_start(config: &Config, plat: &impl Platform) -> anyhow::Result<()> {
         &log_config.access,
         &log_config.error,
     ))?;
-    let merge_subs = s.routes.as_ref().and_then(|r| r.merge_subs) == Some(true);
     let routing = RoutingContext {
         corporate_traffic: &corporate_traffic,
         proxy_traffic: &proxy_traffic,
@@ -683,15 +678,7 @@ fn cmd_start(config: &Config, plat: &impl Platform) -> anyhow::Result<()> {
                 info!("engine selected: xray (uri)");
                 let params = protocol::parse_uri(&resolved_uri)?;
                 let dns_mappings = s.corporate_dns.unwrap_or_default();
-                start_xray_engine(
-                    config,
-                    plat,
-                    &params,
-                    static_port,
-                    &routing,
-                    (&[], &[]),
-                    dns_mappings,
-                )
+                start_xray_engine(config, plat, &params, static_port, &routing, dns_mappings)
             }
             engine::EngineMode::Awg => {
                 info!("engine selected: awg (vpn:// uri)");
@@ -740,32 +727,10 @@ fn cmd_start(config: &Config, plat: &impl Platform) -> anyhow::Result<()> {
                 main_algorithm(config, plat, static_port)
             }
         },
-        StartSource::Entry(entry) => {
-            info!("engine selected: xray (json subscription entry)");
-            // `remarks` verbatim from the panel, same as the address in
-            // `health::candidate_line` - escaped for the same reason.
-            debug!(
-                "using JSON subscription entry: {}",
-                entry.params.name.escape_debug()
-            );
-            let (subs_domains, subs_ips) = subs_direct_slices(merge_subs, &entry);
-            if merge_subs && (!subs_domains.is_empty() || !subs_ips.is_empty()) {
-                info!(
-                    "merged {} direct domains + {} direct ip entries from subscription",
-                    subs_domains.len(),
-                    subs_ips.len()
-                );
-            }
-            let dns_mappings = s.corporate_dns.unwrap_or_default();
-            start_xray_engine(
-                config,
-                plat,
-                &entry.params,
-                static_port,
-                &routing,
-                (subs_domains, subs_ips),
-                dns_mappings,
-            )
+        StartSource::Entry(profile) => {
+            info!("engine selected: xray (json subscription profile)");
+            profile::write_profile(&config.xray_config, &profile)?;
+            main_algorithm(config, plat, static_port)
         }
     };
 
@@ -1135,7 +1100,7 @@ fn main_algorithm(config: &Config, plat: &impl Platform, port: u16) -> anyhow::R
     update_config_port(&config.xray_config, port)?;
 
     let spawn_started = std::time::Instant::now();
-    let pid = match xray::start(config) {
+    let pid = match xray::start(config, Some(port)) {
         Ok(pid) => pid,
         Err(e) => {
             let all = xray::list_xray_processes(&config.xray_bin);
@@ -3554,33 +3519,6 @@ mod tests {
             super::choose_source(true, true, true),
             super::SourceDecision::JsonSubs
         );
-    }
-
-    fn json_entry_with_direct_rules() -> crate::jsonsubs::ServerEntry {
-        crate::jsonsubs::ServerEntry {
-            params: crate::protocol::parse_uri("vless://uuid@host.com:443?encryption=none")
-                .unwrap(),
-            direct_domains: vec!["corp.example.com".to_string()],
-            direct_ips: vec!["geoip:ru".to_string()],
-        }
-    }
-
-    #[test]
-    fn test_subs_direct_slices_merge_on_returns_entry_lists() {
-        let entry = json_entry_with_direct_rules();
-        let (domains, ips) = super::subs_direct_slices(true, &entry);
-        assert_eq!(domains, entry.direct_domains.as_slice());
-        assert_eq!(ips, entry.direct_ips.as_slice());
-    }
-
-    #[test]
-    fn test_subs_direct_slices_merge_off_returns_empty_despite_entry_contents() {
-        let entry = json_entry_with_direct_rules();
-        assert!(!entry.direct_domains.is_empty());
-        assert!(!entry.direct_ips.is_empty());
-        let (domains, ips) = super::subs_direct_slices(false, &entry);
-        assert!(domains.is_empty());
-        assert!(ips.is_empty());
     }
 
     // --- logging ---------------------------------------------------------
